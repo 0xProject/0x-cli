@@ -19,6 +19,24 @@ Swap a token on one chain for a token on another in a single command. Supports E
 - `--sort price|speed` (default `price`) orders the fetched quotes; `--max-quotes` (default 3) caps how many are fetched.
 - `--sell` is validated against the origin chain's address format, `--buy` against the destination's.
 
+## Route filtering
+
+Steer which bridges and DEX sources the router may use. All three are comma-separated (or repeat the flag) and optional:
+
+- `--included-bridges <a,b>` — only route through these bridge providers.
+- `--excluded-bridges <a,b>` — never route through these bridge providers.
+- `--excluded-swap-sources <a,b>` — exclude these DEX sources on **both** legs.
+
+`--included-bridges` and `--excluded-bridges` are mutually exclusive — passing both is an input error (exit **2**). Bridge/source names aren't validated client-side; unknown names pass through and the API decides (a filter that removes every route surfaces as `NO_LIQUIDITY`, exit 6).
+
+```bash
+0x cross-chain --from base --to arbitrum \
+  --sell 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 \
+  --buy 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 \
+  --amount 1000000 --excluded-bridges across,stargate \
+  --select-quote best-price --yes -o json-envelope
+```
+
 ## The two-step agent pattern
 
 Without `--yes`, the CLI emits the selected quote as a preview envelope and exits **25** — nothing is signed. Use this to show the user the bridge, rate, and ETA before committing:

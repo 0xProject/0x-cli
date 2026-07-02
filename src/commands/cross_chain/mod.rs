@@ -65,21 +65,27 @@ pub async fn run(
     let ephemeral_signer = origin.is_solana().then(solana_sdk::signature::Keypair::new);
     let ephemeral_signer_pubkey = ephemeral_signer.as_ref().map(|kp| kp.pubkey().to_string());
     let spinner = output.spinner_guard("Fetching cross-chain quotes...");
-    let quotes_resp = client
-        .get_cross_chain_quotes(
-            &origin.api_chain_id(),
-            &destination.api_chain_id(),
-            &args.sell,
-            &args.buy,
-            &args.amount,
-            &origin_address,
-            &destination_address,
-            Some(args.slippage),
-            Some(sort_by),
-            Some(args.max_quotes),
-            ephemeral_signer_pubkey.as_deref(),
-        )
-        .await?;
+    // Bind the chain-id strings to locals: `CrossChainQuoteParams` borrows
+    // them and outlives this statement, so they can't be temporaries.
+    let origin_chain_id_str = origin.api_chain_id();
+    let destination_chain_id_str = destination.api_chain_id();
+    let quote_params = crate::api::cross_chain::CrossChainQuoteParams {
+        origin_chain: &origin_chain_id_str,
+        destination_chain: &destination_chain_id_str,
+        sell_token: &args.sell,
+        buy_token: &args.buy,
+        sell_amount: &args.amount,
+        origin_address: &origin_address,
+        destination_address: &destination_address,
+        slippage_bps: Some(args.slippage),
+        sort_by: Some(sort_by),
+        max_quotes: Some(args.max_quotes),
+        solana_ephemeral_signer_pubkey: ephemeral_signer_pubkey.as_deref(),
+        included_bridges: &args.included_bridges,
+        excluded_bridges: &args.excluded_bridges,
+        excluded_swap_sources: &args.excluded_swap_sources,
+    };
+    let quotes_resp = client.get_cross_chain_quotes(&quote_params).await?;
     drop(spinner);
 
     if quotes_resp.quotes.is_empty() || !quotes_resp.liquidity_available {

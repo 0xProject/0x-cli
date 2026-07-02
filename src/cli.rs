@@ -700,6 +700,21 @@ pub struct CrossChainArgs {
     /// Maximum number of quotes to fetch (1-10)
     #[arg(long, default_value = "3")]
     pub max_quotes: u8,
+
+    /// Only route through these bridge providers (comma-separated, or repeat
+    /// the flag). Mutually exclusive with --excluded-bridges.
+    #[arg(long, value_delimiter = ',', conflicts_with = "excluded_bridges")]
+    pub included_bridges: Vec<String>,
+
+    /// Never route through these bridge providers (comma-separated, or repeat
+    /// the flag). Mutually exclusive with --included-bridges.
+    #[arg(long, value_delimiter = ',')]
+    pub excluded_bridges: Vec<String>,
+
+    /// Exclude these DEX sources from routing on both chains (comma-separated,
+    /// or repeat the flag).
+    #[arg(long, value_delimiter = ',')]
+    pub excluded_swap_sources: Vec<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -749,4 +764,75 @@ pub enum StatusType {
     Gasless,
     /// Cross-chain bridge status
     CrossChain,
+}
+
+#[cfg(test)]
+mod cross_chain_arg_tests {
+    use super::*;
+    use clap::Parser;
+
+    /// The minimal required cross-chain invocation; tests append flags.
+    fn base_args() -> Vec<&'static str> {
+        vec![
+            "0x",
+            "cross-chain",
+            "--from",
+            "base",
+            "--to",
+            "arbitrum",
+            "--sell",
+            "0xsell",
+            "--buy",
+            "0xbuy",
+            "--amount",
+            "1000000",
+        ]
+    }
+
+    fn parse_cross_chain(extra: &[&str]) -> Result<CrossChainArgs, clap::Error> {
+        let mut argv = base_args();
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::CrossChain(args) => Ok(args),
+            _ => panic!("expected cross-chain subcommand"),
+        }
+    }
+
+    #[test]
+    fn filters_default_to_empty() {
+        let args = parse_cross_chain(&[]).unwrap();
+        assert!(args.included_bridges.is_empty());
+        assert!(args.excluded_bridges.is_empty());
+        assert!(args.excluded_swap_sources.is_empty());
+    }
+
+    #[test]
+    fn comma_separated_excluded_bridges_split_into_vec() {
+        let args = parse_cross_chain(&["--excluded-bridges", "across,stargate"]).unwrap();
+        assert_eq!(args.excluded_bridges, vec!["across", "stargate"]);
+    }
+
+    #[test]
+    fn repeated_flag_accumulates() {
+        let args = parse_cross_chain(&[
+            "--excluded-swap-sources",
+            "Curve",
+            "--excluded-swap-sources",
+            "Uniswap_V3",
+        ])
+        .unwrap();
+        assert_eq!(args.excluded_swap_sources, vec!["Curve", "Uniswap_V3"]);
+    }
+
+    #[test]
+    fn included_and_excluded_bridges_are_mutually_exclusive() {
+        let err = parse_cross_chain(&[
+            "--included-bridges",
+            "relay",
+            "--excluded-bridges",
+            "across",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 }

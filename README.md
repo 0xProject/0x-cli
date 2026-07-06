@@ -259,7 +259,7 @@ No gas fees required. The 0x protocol handles gas on your behalf.
 0x cross-chain --from base --to arbitrum \
   --sell 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 --buy 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --amount 1000000 --sort speed
 
-# Stream quotes as they're discovered (SSE) — first quote in ~1-2s
+# Stream quotes as they're discovered (SSE)
 0x cross-chain --from base --to arbitrum \
   --sell 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 --buy 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --amount 1000000 --stream
 ```

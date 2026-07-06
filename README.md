@@ -258,7 +258,17 @@ No gas fees required. The 0x protocol handles gas on your behalf.
 # Sort by fastest bridge
 0x cross-chain --from base --to arbitrum \
   --sell 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 --buy 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --amount 1000000 --sort speed
+
+# Stream quotes as they're discovered (SSE) — first quote in ~1-2s
+0x cross-chain --from base --to arbitrum \
+  --sell 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 --buy 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --amount 1000000 --stream
 ```
+
+`--stream` fetches quotes progressively via Server-Sent Events instead of
+waiting for all bridges to respond. Progress appears on stderr; the final
+output is identical to the non-streaming mode, with quotes re-sorted best
+price first before selection. Cannot be combined with `--sort`; `--max-quotes`
+defaults to 5 (1-10) instead of 3.
 
 Solana-origin swaps automatically include routes that need an extra one-shot
 transaction signer (e.g. Circle CCTP): the CLI generates a fresh keypair per

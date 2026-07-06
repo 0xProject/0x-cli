@@ -4,6 +4,7 @@
 
 mod output;
 mod select;
+mod stream;
 
 pub use output::{CrossChainDryRunOutput, CrossChainOutput, DryRunQuote, DryRunStep};
 
@@ -57,6 +58,8 @@ pub async fn run(
         QuoteSort::Speed => "speed",
     };
 
+    let max_quotes = resolve_max_quotes(args.stream, args.max_quotes);
+
     // Step 1: Get quotes
     // Some Solana-origin routes (e.g. Circle CCTP) need a one-shot extra
     // signer whose keypair the caller holds; generating one per request and
@@ -64,7 +67,6 @@ pub async fn run(
     // in memory and co-signs at submission.
     let ephemeral_signer = origin.is_solana().then(solana_sdk::signature::Keypair::new);
     let ephemeral_signer_pubkey = ephemeral_signer.as_ref().map(|kp| kp.pubkey().to_string());
-    let spinner = output.spinner_guard("Fetching cross-chain quotes...");
     // Bind the chain-id strings to locals: `CrossChainQuoteParams` borrows
     // them and outlives this statement, so they can't be temporaries.
     let origin_chain_id_str = origin.api_chain_id();
@@ -78,15 +80,22 @@ pub async fn run(
         origin_address: &origin_address,
         destination_address: &destination_address,
         slippage_bps: Some(args.slippage),
+        // Ignored by the streaming endpoint (`stream_query_pairs` drops it).
         sort_by: Some(sort_by),
-        max_quotes: Some(args.max_quotes),
+        max_quotes: Some(max_quotes),
         solana_ephemeral_signer_pubkey: ephemeral_signer_pubkey.as_deref(),
         included_bridges: &args.included_bridges,
         excluded_bridges: &args.excluded_bridges,
         excluded_swap_sources: &args.excluded_swap_sources,
     };
-    let quotes_resp = client.get_cross_chain_quotes(&quote_params).await?;
-    drop(spinner);
+    let quotes_resp = if args.stream {
+        stream::fetch_quotes_via_stream(&client, &quote_params, output).await?
+    } else {
+        let spinner = output.spinner_guard("Fetching cross-chain quotes...");
+        let resp = client.get_cross_chain_quotes(&quote_params).await?;
+        drop(spinner);
+        resp
+    };
 
     if quotes_resp.quotes.is_empty() || !quotes_resp.liquidity_available {
         return Err(CliError::Api {
@@ -446,6 +455,12 @@ pub async fn run(
     Ok(output.emit_success("cross-chain", &result, metadata, warnings, exit_code))
 }
 
+/// Per-mode `--max-quotes` default: 3 buffered, 5 streaming. Range validation
+/// (1-10) lives on the clap arg definition.
+fn resolve_max_quotes(stream: bool, requested: Option<u8>) -> u8 {
+    requested.unwrap_or(if stream { 5 } else { 3 })
+}
+
 /// A loaded origin wallet — exactly one of EVM, Solana, or Tron, depending on
 /// the origin chain. Held for the lifetime of a cross-chain swap so we don't
 /// re-load (and re-prompt the OS keyring) on every step.
@@ -608,5 +623,18 @@ mod tron_wiring_tests {
         let solana = chain::resolve_chain("solana").unwrap();
         let tron = chain::resolve_chain("tron").unwrap();
         assert_ne!(solana.chain_type, tron.chain_type);
+    }
+
+    #[test]
+    fn max_quotes_defaults_per_mode() {
+        assert_eq!(resolve_max_quotes(false, None), 3);
+        assert_eq!(resolve_max_quotes(true, None), 5);
+    }
+
+    #[test]
+    fn max_quotes_explicit_value_wins_in_both_modes() {
+        // Range enforcement (1-10) lives on the clap arg, not here.
+        assert_eq!(resolve_max_quotes(false, Some(7)), 7);
+        assert_eq!(resolve_max_quotes(true, Some(7)), 7);
     }
 }

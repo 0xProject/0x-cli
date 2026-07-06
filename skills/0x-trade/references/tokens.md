@@ -14,6 +14,7 @@ Run `0x chains -o json-envelope` for the live list (with explorer URLs and chain
 | 480 | worldchain | World Chain | ETH |
 | 999 | hyperevm | HyperEVM | HYPE |
 | 2741 | abstract | Abstract | ETH |
+| 4663 | robinhood | Robinhood Chain | ETH |
 | 5000 | mantle | Mantle | MNT |
 | 8453 | base | Base | ETH |
 | 42161 | arbitrum | Arbitrum | ETH |

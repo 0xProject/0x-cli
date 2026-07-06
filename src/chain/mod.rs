@@ -316,6 +316,19 @@ const CHAINS: &[ChainInfo] = &[
         default_rpc_url: Some("https://rpc.hyperliquid.xyz/evm"),
     },
     ChainInfo {
+        id: ChainId::Numeric(4663),
+        name: "robinhood",
+        display_name: "Robinhood Chain",
+        native_token: "ETH",
+        explorer_url: "https://robinhoodchain.blockscout.com",
+        chain_type: ChainType::Evm,
+        // Public endpoint documented by Robinhood; rate-limited (they steer
+        // production traffic to Alchemy et al.), which matches how the other
+        // built-in defaults here are "good enough to try, configure your own
+        // for real volume".
+        default_rpc_url: Some("https://rpc.mainnet.chain.robinhood.com"),
+    },
+    ChainInfo {
         id: ChainId::Solana,
         name: "solana",
         display_name: "Solana",
@@ -500,6 +513,21 @@ mod tests {
     fn test_resolve_by_id() {
         let chain = resolve_chain("8453").unwrap();
         assert_eq!(chain.name, "base");
+    }
+
+    #[test]
+    fn test_resolve_robinhood() {
+        let by_name = resolve_chain("robinhood").unwrap();
+        assert!(by_name.is_evm());
+        assert_eq!(by_name.numeric_id(), Some(4663));
+        assert_eq!(by_name.api_chain_id(), "4663");
+        // Blockscout explorer uses the standard /tx/ path.
+        assert_eq!(
+            by_name.explorer_tx_url("0xabc"),
+            "https://robinhoodchain.blockscout.com/tx/0xabc"
+        );
+        // Resolvable by numeric ID too.
+        assert_eq!(resolve_chain("4663").unwrap().name, "robinhood");
     }
 
     #[test]

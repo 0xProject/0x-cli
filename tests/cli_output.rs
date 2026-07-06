@@ -155,6 +155,107 @@ fn test_unknown_subcommand_exits_2() {
 }
 
 #[test]
+fn test_cross_chain_stream_conflicts_with_sort() {
+    // clap rejects the combination at parse time (exit 2) before any network
+    // or wallet resolution — the streaming endpoint can't sort quotes.
+    cmd()
+        .args([
+            "cross-chain",
+            "--stream",
+            "--sort",
+            "speed",
+            "--from",
+            "base",
+            "--to",
+            "arbitrum",
+            "--sell",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--buy",
+            "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "--amount",
+            "100",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn test_cross_chain_help_lists_stream() {
+    cmd()
+        .args(["cross-chain", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--stream"));
+}
+
+#[test]
+fn test_cross_chain_stream_flag_parses() {
+    // --stream with a full arg set (no --sort) must get past clap parsing —
+    // exit 2 is reserved for usage errors. In an empty HOME it then fails on
+    // the missing wallet instead.
+    let (mut cmd, _tmp) = cmd_in_temp_home();
+    cmd.env("ZEROEX_API_KEY", "dummy-test-key");
+    let output = cmd
+        .args([
+            "cross-chain",
+            "--stream",
+            "--from",
+            "base",
+            "--to",
+            "arbitrum",
+            "--sell",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--buy",
+            "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "--amount",
+            "100",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .output()
+        .expect("failed to run");
+
+    assert!(!output.status.success());
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "must not be a clap usage error"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("invalid JSON error");
+    assert_eq!(json["code"], "WALLET_NOT_FOUND");
+}
+
+#[test]
+fn test_cross_chain_max_quotes_out_of_range_rejected() {
+    // Range enforcement (1-10) is a clap value_parser → usage error, exit 2.
+    cmd()
+        .args([
+            "cross-chain",
+            "--from",
+            "base",
+            "--to",
+            "arbitrum",
+            "--sell",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--buy",
+            "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "--amount",
+            "100",
+            "--max-quotes",
+            "11",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("--max-quotes"));
+}
+
+#[test]
 fn test_swap_unknown_chain() {
     let output = cmd()
         .args([
@@ -470,7 +571,10 @@ fn test_telemetry_inert_without_compiled_key() {
     cmd.args(["chains", "-o", "json"]).assert().success();
 
     let queue = tmp.path().join(".0x-config/telemetry-queue.jsonl");
-    assert!(!queue.exists(), "telemetry queue should not exist in a keyless build");
+    assert!(
+        !queue.exists(),
+        "telemetry queue should not exist in a keyless build"
+    );
 
     // No install id should have been persisted either.
     let config = tmp.path().join(".0x-config/config.toml");
@@ -488,7 +592,10 @@ fn test_telemetry_inert_without_compiled_key() {
 fn test_telemetry_opt_out_env_leaves_no_trace() {
     for (k, v) in [("DO_NOT_TRACK", "1"), ("ZEROEX_TELEMETRY", "0")] {
         let (mut cmd, tmp) = cmd_in_temp_home();
-        cmd.env(k, v).args(["chains", "-o", "json"]).assert().success();
+        cmd.env(k, v)
+            .args(["chains", "-o", "json"])
+            .assert()
+            .success();
         let queue = tmp.path().join(".0x-config/telemetry-queue.jsonl");
         assert!(!queue.exists(), "{k}={v} should produce no telemetry queue");
     }
@@ -647,22 +754,38 @@ fn chains_list_includes_tron() {
     cmd.args(["chains", "-o", "json"]);
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"tron\""), "chains output should list tron: {stdout}");
-    assert!(stdout.contains("\"tvm\""), "chains output should show tvm chain_type: {stdout}");
+    assert!(
+        stdout.contains("\"tron\""),
+        "chains output should list tron: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"tvm\""),
+        "chains output should show tvm chain_type: {stdout}"
+    );
 }
 
 #[test]
 fn swap_rejects_tron_with_cross_chain_hint() {
     let mut cmd = assert_cmd::Command::cargo_bin("0x").unwrap();
     cmd.args([
-        "swap", "--chain", "tron",
-        "--sell", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-        "--buy", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
-        "--amount", "1000000", "-o", "json-envelope",
+        "swap",
+        "--chain",
+        "tron",
+        "--sell",
+        "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+        "--buy",
+        "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+        "--amount",
+        "1000000",
+        "-o",
+        "json-envelope",
     ]);
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("cross-chain"), "expected cross-chain hint, got: {stdout}");
+    assert!(
+        stdout.contains("cross-chain"),
+        "expected cross-chain hint, got: {stdout}"
+    );
 }
 
 // ─── Agent payments (--pay) ───────────────────────────────────
@@ -691,10 +814,17 @@ fn pay_invalid_value_rejected_by_clap() {
     // Unknown --pay value is an arg-parse error listing the valid choices.
     cmd()
         .args([
-            "price", "--chain", "base",
-            "--sell", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            "--buy", "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
-            "--amount", "100000", "--pay", "bogus",
+            "price",
+            "--chain",
+            "base",
+            "--sell",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--buy",
+            "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+            "--amount",
+            "100000",
+            "--pay",
+            "bogus",
         ])
         .assert()
         .failure()
@@ -707,10 +837,19 @@ fn pay_rejected_on_solana_chain() {
     let (mut cmd, _tmp) = cmd_in_temp_home();
     let out = cmd
         .args([
-            "price", "--chain", "solana",
-            "--sell", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-            "--buy", "So11111111111111111111111111111111111111112",
-            "--amount", "1000000", "--pay", "x402-evm", "-o", "json",
+            "price",
+            "--chain",
+            "solana",
+            "--sell",
+            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "--buy",
+            "So11111111111111111111111111111111111111112",
+            "--amount",
+            "1000000",
+            "--pay",
+            "x402-evm",
+            "-o",
+            "json",
         ])
         .output()
         .expect("failed to run");
@@ -724,10 +863,20 @@ fn pay_rejected_with_gasless() {
     let (mut cmd, _tmp) = cmd_in_temp_home();
     let out = cmd
         .args([
-            "price", "--chain", "base",
-            "--sell", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            "--buy", "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
-            "--amount", "100000", "--pay", "x402-evm", "--gasless", "-o", "json",
+            "price",
+            "--chain",
+            "base",
+            "--sell",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--buy",
+            "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+            "--amount",
+            "100000",
+            "--pay",
+            "x402-evm",
+            "--gasless",
+            "-o",
+            "json",
         ])
         .output()
         .expect("failed to run");
@@ -747,10 +896,21 @@ fn pay_invalid_max_payment_rejected() {
             "0x0000000000000000000000000000000000000000000000000000000000000001",
         )
         .args([
-            "price", "--chain", "base",
-            "--sell", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            "--buy", "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
-            "--amount", "100000", "--pay", "x402-evm", "--max-payment", "0", "-o", "json",
+            "price",
+            "--chain",
+            "base",
+            "--sell",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--buy",
+            "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+            "--amount",
+            "100000",
+            "--pay",
+            "x402-evm",
+            "--max-payment",
+            "0",
+            "-o",
+            "json",
         ])
         .output()
         .expect("failed to run");

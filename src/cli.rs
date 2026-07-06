@@ -697,9 +697,17 @@ pub struct CrossChainArgs {
     #[arg(long)]
     pub select_quote: Option<String>,
 
-    /// Maximum number of quotes to fetch (1-10)
-    #[arg(long, default_value = "3")]
-    pub max_quotes: u8,
+    /// Maximum number of quotes to fetch (1-10). Defaults to 3, or 5 with
+    /// --stream.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+    pub max_quotes: Option<u8>,
+
+    /// Stream quotes progressively via Server-Sent Events as they are
+    /// discovered, instead of waiting for one buffered response. Cannot be
+    /// combined with --sort (the streaming endpoint returns quotes in
+    /// discovery order).
+    #[arg(long, conflicts_with = "sort")]
+    pub stream: bool,
 
     /// Only route through these bridge providers (comma-separated, or repeat
     /// the flag). Mutually exclusive with --excluded-bridges.

@@ -25,6 +25,14 @@ pub const BASE_URL: &str = "https://api.0x.org";
 /// raw instruction byte arrays that otherwise spam the user's terminal.
 const PARSE_ERROR_BODY_MAX: usize = 512;
 
+/// Floor for the per-request timeout on the SSE streaming endpoints. The
+/// client-wide `timeout` (default 30s) covers the whole request including body
+/// read, which would abort a stream that legitimately stays open until the
+/// server's own ~30s cutoff. Stream requests use `max(configured timeout,
+/// this floor)` so a larger `--timeout` is honored but the default can't kill
+/// a healthy stream mid-read.
+const STREAM_TIMEOUT_FLOOR_SECS: u64 = 45;
+
 /// Walk a 0x error response `data` object for a nested error code name. The v2
 /// API has historically used top-level `name`, but older / nested validation
 /// responses surface the actual cause inside `data.details[].code`,
@@ -66,7 +74,7 @@ pub fn truncate_for_error(body: &str) -> String {
 /// endpoint-specific suggestions (e.g. point users at support when their plan
 /// doesn't include Solana or cross-chain access).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndpointKind {
+pub(crate) enum EndpointKind {
     EvmSwap,
     Gasless,
     Solana,
@@ -97,6 +105,62 @@ impl EndpointKind {
             Self::CrossChain => Some("the cross-chain API"),
             _ => None,
         }
+    }
+}
+
+/// Map a 0x API error name (top-level `name` or a nested `data.*.code`) to a
+/// typed error code. Shared by the buffered error mapper (`map_api_error`)
+/// and the cross-chain SSE stream's terminal `error` events so both paths
+/// classify identically. Returns `None` for unrecognized names so callers can
+/// apply their own status-aware fallback.
+pub(crate) fn error_code_for_api_name(name: &str) -> Option<ErrorCode> {
+    match name {
+        "INSUFFICIENT_BALANCE" | "INSUFFICIENT_BALANCE_OR_ALLOWANCE" => {
+            Some(ErrorCode::InsufficientBalance)
+        }
+        "INSUFFICIENT_ASSET_LIQUIDITY" | "NO_LIQUIDITY" => Some(ErrorCode::NoLiquidity),
+        "INSUFFICIENT_ALLOWANCE" => Some(ErrorCode::InsufficientAllowance),
+        "INPUT_INVALID" | "SWAP_VALIDATION_FAILED" => Some(ErrorCode::InputInvalid),
+        "RECIPIENT_NOT_SUPPORTED"
+        | "TOKEN_NOT_SUPPORTED"
+        | "SELL_TOKEN_NOT_AUTHORIZED_FOR_TRADE"
+        | "BUY_TOKEN_NOT_AUTHORIZED_FOR_TRADE" => Some(ErrorCode::TokenNotSupported),
+        "SELL_AMOUNT_TOO_SMALL" => Some(ErrorCode::SellAmountTooSmall),
+        "USER_NOT_AUTHORIZED" | "TAKER_NOT_AUTHORIZED_FOR_TRADE" => {
+            Some(ErrorCode::InvalidSignature)
+        }
+        _ => None,
+    }
+}
+
+/// Suggestion line for a mapped API error code. Shared by `map_api_error` and
+/// the SSE stream's terminal `error` events so streaming errors carry the same
+/// guidance as buffered ones.
+pub(crate) fn suggestion_for_error_code(code: ErrorCode, endpoint: EndpointKind) -> Option<String> {
+    match code {
+        ErrorCode::InsufficientBalance => {
+            Some("Fund your wallet with more tokens or reduce the amount".into())
+        }
+        ErrorCode::InsufficientAllowance => Some(
+            "Run the swap with --approval exact (or unlimited) so the CLI approves the spender automatically".into(),
+        ),
+        ErrorCode::NoLiquidity => {
+            Some("Try a different token pair, a smaller amount, or a different chain".into())
+        }
+        ErrorCode::ApiKeyMissing => {
+            Some("Set your API key with '0x config set api_key <key>'".into())
+        }
+        ErrorCode::ApiAccessDenied => {
+            let product = endpoint.entitlement_label().unwrap_or("this endpoint");
+            Some(format!(
+                "If your API key is correct, you might not have access to {product}. Contact 0x support: {SUPPORT_URL}"
+            ))
+        }
+        ErrorCode::TokenNotSupported => {
+            Some("Check the token address is correct for this chain".into())
+        }
+        ErrorCode::SellAmountTooSmall => Some("Increase the sell amount".into()),
+        _ => None,
     }
 }
 
@@ -192,6 +256,9 @@ fn map_send_error(e: &reqwest_middleware::Error) -> CliError {
 pub struct ApiClient {
     client: ClientWithMiddleware,
     base_url: String,
+    /// The configured client-wide timeout, kept so streaming requests can
+    /// compute their per-request override (`max(timeout, stream floor)`).
+    timeout_secs: u64,
 }
 
 impl ApiClient {
@@ -230,6 +297,7 @@ impl ApiClient {
         Ok(Self {
             client,
             base_url: BASE_URL.to_string(),
+            timeout_secs,
         })
     }
 
@@ -274,7 +342,64 @@ impl ApiClient {
         let endpoint = EndpointKind::from_path(path);
 
         let response = req.send().await.map_err(|e| map_send_error(&e))?;
+        let response = self.check_response_status(endpoint, response).await?;
+        let code = response.status().as_u16();
 
+        // Success — parse response body.
+        let body = response.text().await.map_err(|e| CliError::Api {
+            code: ErrorCode::NetworkError,
+            message: format!("Failed to read response body: {e}"),
+            status: Some(code),
+            details: None,
+            suggestion: None,
+        })?;
+
+        serde_json::from_str::<T>(&body).map_err(|e| CliError::Api {
+            code: ErrorCode::ApiError,
+            message: format!("Failed to parse API response: {e}"),
+            status: Some(code),
+            details: Some(serde_json::json!({ "body_preview": truncate_for_error(&body) })),
+            suggestion: None,
+        })
+    }
+
+    /// Open a GET request for chunked/streaming reads (SSE). Retries on
+    /// transient failures via the middleware, maps any non-2xx through the
+    /// same path as `send`, and on success hands back the raw
+    /// `reqwest::Response` so the caller can drive `Response::chunk` itself.
+    /// The per-request timeout is the configured client timeout raised to the
+    /// streaming floor, so a long-lived stream isn't cut short mid-read but a
+    /// larger `--timeout` still applies.
+    #[tracing::instrument(skip(self, params), fields(path = path, status))]
+    pub async fn get_stream(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<reqwest::Response, CliError> {
+        let endpoint = EndpointKind::from_path(path);
+        let url = format!("{}{}", self.base_url, path);
+        let req = self
+            .client
+            .get(&url)
+            .query(params)
+            .timeout(Duration::from_secs(
+                self.timeout_secs.max(STREAM_TIMEOUT_FLOOR_SECS),
+            ));
+        let response = req.send().await.map_err(|e| map_send_error(&e))?;
+        self.check_response_status(endpoint, response).await
+    }
+
+    /// Map any non-2xx HTTP response to a typed `CliError`, reading the (JSON)
+    /// error body only in the failure case. On 2xx the response is returned
+    /// untouched so the caller can consume the body however it likes —
+    /// buffered (`send`) or chunked (`get_stream`). Keeping the status→error
+    /// mapping in one place is what lets the streaming path surface the exact
+    /// same entitlement-aware errors as the buffered path.
+    async fn check_response_status(
+        &self,
+        endpoint: EndpointKind,
+        response: reqwest::Response,
+    ) -> Result<reqwest::Response, CliError> {
         let status = response.status();
         let code = status.as_u16();
         tracing::Span::current().record("status", code);
@@ -352,22 +477,7 @@ impl ApiClient {
             return Err(self.map_api_error(endpoint, code, &body));
         }
 
-        // Success — parse response body.
-        let body = response.text().await.map_err(|e| CliError::Api {
-            code: ErrorCode::NetworkError,
-            message: format!("Failed to read response body: {e}"),
-            status: Some(code),
-            details: None,
-            suggestion: None,
-        })?;
-
-        serde_json::from_str::<T>(&body).map_err(|e| CliError::Api {
-            code: ErrorCode::ApiError,
-            message: format!("Failed to parse API response: {e}"),
-            status: Some(code),
-            details: Some(serde_json::json!({ "body_preview": truncate_for_error(&body) })),
-            suggestion: None,
-        })
+        Ok(response)
     }
 
     /// Map a 4xx API error response to a CliError with the appropriate error code.
@@ -404,30 +514,13 @@ impl ApiClient {
         let (code, message, details) = if let Some(ref err) = parsed {
             let nested_name = err.data.as_ref().and_then(extract_nested_name);
             let primary_name = err.name.as_deref().or(nested_name.as_deref());
-            let code = match primary_name {
-                Some("INSUFFICIENT_BALANCE") => ErrorCode::InsufficientBalance,
-                Some("INSUFFICIENT_BALANCE_OR_ALLOWANCE") => ErrorCode::InsufficientBalance,
-                Some("INSUFFICIENT_ASSET_LIQUIDITY") | Some("NO_LIQUIDITY") => {
-                    ErrorCode::NoLiquidity
-                }
-                Some("INSUFFICIENT_ALLOWANCE") => ErrorCode::InsufficientAllowance,
-                Some("INPUT_INVALID") | Some("SWAP_VALIDATION_FAILED") => ErrorCode::InputInvalid,
-                Some("RECIPIENT_NOT_SUPPORTED") => ErrorCode::TokenNotSupported,
-                Some("TOKEN_NOT_SUPPORTED")
-                | Some("SELL_TOKEN_NOT_AUTHORIZED_FOR_TRADE")
-                | Some("BUY_TOKEN_NOT_AUTHORIZED_FOR_TRADE") => ErrorCode::TokenNotSupported,
-                Some("SELL_AMOUNT_TOO_SMALL") => ErrorCode::SellAmountTooSmall,
-                Some("USER_NOT_AUTHORIZED") | Some("TAKER_NOT_AUTHORIZED_FOR_TRADE") => {
-                    ErrorCode::InvalidSignature
-                }
-                _ => {
-                    if status == 401 || status == 403 || status == 451 {
-                        auth_default
-                    } else {
-                        ErrorCode::ApiError
-                    }
-                }
-            };
+            let code = primary_name.and_then(error_code_for_api_name).unwrap_or(
+                if status == 401 || status == 403 || status == 451 {
+                    auth_default
+                } else {
+                    ErrorCode::ApiError
+                },
+            );
 
             let msg = err
                 .message
@@ -449,31 +542,7 @@ impl ApiClient {
             )
         };
 
-        let suggestion = match code {
-            ErrorCode::InsufficientBalance => {
-                Some("Fund your wallet with more tokens or reduce the amount".into())
-            }
-            ErrorCode::InsufficientAllowance => Some(
-                "Run the swap with --approval exact (or unlimited) so the CLI approves the spender automatically".into(),
-            ),
-            ErrorCode::NoLiquidity => {
-                Some("Try a different token pair, a smaller amount, or a different chain".into())
-            }
-            ErrorCode::ApiKeyMissing => {
-                Some("Set your API key with '0x config set api_key <key>'".into())
-            }
-            ErrorCode::ApiAccessDenied => {
-                let product = endpoint.entitlement_label().unwrap_or("this endpoint");
-                Some(format!(
-                    "If your API key is correct, you might not have access to {product}. Contact 0x support: {SUPPORT_URL}"
-                ))
-            }
-            ErrorCode::TokenNotSupported => {
-                Some("Check the token address is correct for this chain".into())
-            }
-            ErrorCode::SellAmountTooSmall => Some("Increase the sell amount".into()),
-            _ => None,
-        };
+        let suggestion = suggestion_for_error_code(code, endpoint);
 
         CliError::Api {
             code,

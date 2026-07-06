@@ -234,6 +234,16 @@ impl SpinnerGuard {
     pub fn progress_bar(&self) -> Option<&indicatif::ProgressBar> {
         self.inner.as_ref()
     }
+
+    /// Run `f` with the spinner temporarily cleared so anything it writes to
+    /// stderr doesn't interleave with the active tick line. Calls `f`
+    /// directly when the spinner is suppressed (--quiet).
+    pub fn suspend<F: FnOnce() -> R, R>(&self, f: F) -> R {
+        match &self.inner {
+            Some(pb) => pb.suspend(f),
+            None => f(),
+        }
+    }
 }
 
 impl Drop for SpinnerGuard {

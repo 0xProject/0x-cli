@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/0xProject/0x-cli/main/scripts/insta
 ## Features
 
 - **4 APIs**: EVM Swap (Allowance Holder), Gasless Swap, Solana Swap, Cross-Chain
-- **21 chains**: Ethereum, Base, Arbitrum, Optimism, Polygon, BSC, Avalanche, Linea, Scroll, Blast, Mantle, Berachain, Sonic, Unichain, World Chain, Abstract, Ink, Monad, HyperEVM, Solana, Tron
+- **22 chains**: Ethereum, Base, Arbitrum, Optimism, Polygon, BSC, Avalanche, Linea, Scroll, Blast, Mantle, Berachain, Sonic, Unichain, World Chain, Abstract, Ink, Monad, HyperEVM, Robinhood Chain, Solana, Tron
 - **Agent-first**: Auto-detect non-TTY for JSON output, structured error codes, stable exit codes, inline `RESPONSE:` schemas in every `--help`
 - **Pay-per-request (no API key)**: `--pay x402-evm` or `--pay mpp` settles ~$0.01 USDC per request via the 0x agent gateway — for autonomous agents with a funded wallet
 - **Safe by default**: OS keyring for wallet secrets, transaction simulation before every execution, `--dry-run` mode, exact token approvals
@@ -485,6 +485,7 @@ Every interactive prompt has a flag equivalent:
 | 480 | worldchain | World Chain | ETH |
 | 999 | hyperevm | HyperEVM | HYPE |
 | 2741 | abstract | Abstract | ETH |
+| 4663 | robinhood | Robinhood Chain | ETH |
 | 5000 | mantle | Mantle | MNT |
 | 8453 | base | Base | ETH |
 | 42161 | arbitrum | Arbitrum | ETH |

@@ -70,7 +70,10 @@ jobs:
       # Strawberry Perl explicitly.
       - name: Set up NASM (Windows, for vendored OpenSSL)
         if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Use Strawberry Perl for OpenSSL (Windows)
         if: runner.os == 'Windows'
@@ -119,7 +122,7 @@ jobs:
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
 
       - name: Upload to draft release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           draft: true

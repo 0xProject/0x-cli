@@ -14,8 +14,6 @@ const REFUND_SUCCEEDED: &str = "refund_succeeded";
 #[derive(Debug, Default, Serialize)]
 pub struct BridgeFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureDetail>,
@@ -35,7 +33,6 @@ pub struct FailureDetail {
 impl BridgeFailure {
     pub fn from_response(resp: &CrossChainStatusResponse) -> Self {
         Self {
-            failure_status: resp.failure_status().map(str::to_string),
             failure_reason: resp.failure_reason().map(str::to_string),
             failure: resp.failure.as_ref().map(|f| FailureDetail {
                 status: f.status.clone(),
@@ -46,9 +43,13 @@ impl BridgeFailure {
         }
     }
 
+    fn status(&self) -> Option<&str> {
+        self.failure.as_ref()?.status.as_deref()
+    }
+
     /// Whether `tx_hash` is the transaction that returned the funds.
     pub fn is_refund(&self, tx_hash: Option<&str>) -> bool {
-        self.failure_status.as_deref() == Some(REFUND_SUCCEEDED)
+        self.status() == Some(REFUND_SUCCEEDED)
             && tx_hash.is_some()
             && self
                 .failure
@@ -59,7 +60,7 @@ impl BridgeFailure {
 
     /// What the failure means for the funds, when the status is a known one.
     pub fn outcome(&self) -> Option<&'static str> {
-        match self.failure_status.as_deref()? {
+        match self.status()? {
             MANUAL_ACTION_REQUIRED => Some("MANUAL ACTION REQUIRED to recover funds"),
             "refund_pending" => Some("refund is pending"),
             REFUND_SUCCEEDED => Some("funds were refunded"),
@@ -71,7 +72,7 @@ impl BridgeFailure {
 
     /// One line for places that can only carry a message, such as warnings.
     pub fn summary(&self) -> Option<String> {
-        let outcome = self.outcome().or(self.failure_status.as_deref());
+        let outcome = self.outcome().or_else(|| self.status());
         match (outcome, self.failure_reason.as_deref()) {
             (Some(o), Some(r)) => Some(format!("Bridge failed: {o} (reason: {r})")),
             (Some(o), None) => Some(format!("Bridge failed: {o}")),
@@ -104,9 +105,10 @@ impl BridgeFailure {
             }
         };
 
-        if self.failure_status.is_some() || self.failure_reason.is_some() {
+        let status = self.status();
+        if status.is_some() || self.failure_reason.is_some() {
             writeln!(writer, "\n  {}", bold("Failure"))?;
-            if let Some(status) = &self.failure_status {
+            if let Some(status) = status {
                 writeln!(writer, "    {:<10} {}", "Status:", red(status))?;
             }
             if let Some(reason) = &self.failure_reason {
@@ -114,7 +116,7 @@ impl BridgeFailure {
             }
         }
 
-        let role = if self.failure_status.as_deref() == Some(REFUND_SUCCEEDED) {
+        let role = if status == Some(REFUND_SUCCEEDED) {
             "Refund"
         } else {
             "Failure Transaction"
@@ -149,7 +151,7 @@ impl BridgeFailure {
             }
         }
 
-        match self.failure_status.as_deref() {
+        match status {
             Some(MANUAL_ACTION_REQUIRED) => {
                 writeln!(
                     writer,

@@ -29,7 +29,7 @@ Every error carries: `code` (stable), `category`, `retryable`, `message`, and us
 | `TRANSACTION_REVERTED` | execution | 11 | no | On-chain revert — don't retry as-is; explain to the user. |
 | `TRANSACTION_TIMEOUT` | execution | 12 | yes | Tx may still land — poll `0x status` before doing anything else. |
 | `QUOTE_EXPIRED` | execution | 1 | yes | Fetch a fresh quote (just re-run). |
-| `BRIDGE_FAILED` | bridge | 1 | no | Check `data.failure_status` and `data.failure_reason` via `0x status`. |
+| `BRIDGE_FAILED` | bridge | 1 | no | Check `data.failure.status` and `data.failure_reason` via `0x status`. |
 | `BRIDGE_TIMEOUT` | bridge | 12 | yes | Bridge in flight — keep polling `0x status --type cross-chain`. |
 | `USER_CANCELLED` | input | 20 | no | The user said no. Stop. |
 | `PAYMENT_CHALLENGE_INVALID` | payment | 40 | no | The agent gateway's 402 offered no scheme the CLI can pay (`--pay`). Nothing spent — report it. |

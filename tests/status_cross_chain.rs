@@ -139,7 +139,7 @@ fn refund_succeeded() -> Value {
 fn json_reports_why_the_bridge_failed_and_that_action_is_required() {
     let data = MockApi::serve(vec![manual_action_without_recovery()]).status_json(&[]);
 
-    assert_eq!(data["failure_status"], "manual_action_required");
+    assert!(data.get("failure_status").is_none());
     assert_eq!(data["failure_reason"], "slippage");
     assert_eq!(data["failure"]["status"], "manual_action_required");
     assert_eq!(data["failure"]["reason"], "slippage");
@@ -154,7 +154,7 @@ fn json_reports_why_the_bridge_failed_and_that_action_is_required() {
 fn json_reports_the_refund_transaction_and_recovery() {
     let data = MockApi::serve(vec![refund_succeeded()]).status_json(&[]);
 
-    assert_eq!(data["failure_status"], "refund_succeeded");
+    assert_eq!(data["failure"]["status"], "refund_succeeded");
     assert_eq!(data["failure"]["transactions"][0]["tx_hash"], REFUND_TX);
     assert_eq!(
         data["failure"]["transactions"][0]["explorer_url"],
@@ -173,7 +173,6 @@ fn json_keeps_the_legacy_flat_failure_reason() {
     let data = MockApi::serve(vec![body]).status_json(&[]);
 
     assert_eq!(data["failure_reason"], "expired");
-    assert!(data.get("failure_status").is_none());
     assert!(data.get("failure").is_none());
 }
 
@@ -183,7 +182,6 @@ fn json_omits_failure_fields_when_the_bridge_has_not_failed() {
     let data = MockApi::serve(vec![body]).status_json(&[]);
 
     assert!(data.get("failure_reason").is_none());
-    assert!(data.get("failure_status").is_none());
     assert!(data.get("failure").is_none());
 }
 
@@ -196,7 +194,7 @@ fn unrecognised_failure_values_are_passed_through() {
     );
     let data = MockApi::serve(vec![body]).status_json(&[]);
 
-    assert_eq!(data["failure_status"], "escalated");
+    assert_eq!(data["failure"]["status"], "escalated");
     assert_eq!(data["failure_reason"], "brand_new_reason");
     assert_eq!(data["status_detail"], "Bridge transfer failed");
 }
@@ -278,7 +276,7 @@ fn poll_stops_on_a_failure_that_needs_manual_action() {
     let data = api.status_json(&["--poll", "--poll-interval", "1"]);
 
     assert_eq!(data["terminal"], true);
-    assert_eq!(data["failure_status"], "manual_action_required");
+    assert_eq!(data["failure"]["status"], "manual_action_required");
     assert_eq!(api.requests.load(Ordering::SeqCst), 2);
 }
 
@@ -296,7 +294,7 @@ fn poll_stops_while_a_refund_is_still_pending() {
     let data = api.status_json(&["--poll", "--poll-interval", "1"]);
 
     assert_eq!(data["terminal"], true);
-    assert_eq!(data["failure_status"], "refund_pending");
+    assert_eq!(data["failure"]["status"], "refund_pending");
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
 
     let out = api.status_human();

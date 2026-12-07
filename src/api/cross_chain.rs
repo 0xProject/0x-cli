@@ -301,10 +301,6 @@ fn chain_id_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stri
 }
 
 impl CrossChainStatusResponse {
-    pub fn failure_status(&self) -> Option<&str> {
-        self.failure.as_ref()?.status.as_deref()
-    }
-
     pub fn failure_reason(&self) -> Option<&str> {
         self.failure_reason
             .as_deref()

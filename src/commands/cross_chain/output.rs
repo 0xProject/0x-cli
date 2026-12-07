@@ -486,7 +486,8 @@ mod tests {
         };
 
         let json = serde_json::to_value(&output).unwrap();
-        assert_eq!(json["failure_status"], "manual_action_required");
+        assert!(json.get("failure_status").is_none());
+        assert_eq!(json["failure"]["status"], "manual_action_required");
         assert_eq!(json["failure_reason"], "slippage");
 
         let mut human = Vec::new();

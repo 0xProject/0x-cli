@@ -8,6 +8,7 @@ use serde::Serialize;
 use std::io::{self, Write};
 
 const MANUAL_ACTION_REQUIRED: &str = "manual_action_required";
+const REFUND_SUCCEEDED: &str = "refund_succeeded";
 
 /// Flattened into the command's output; empty unless the API reported a failure.
 #[derive(Debug, Default, Serialize)]
@@ -47,7 +48,7 @@ impl BridgeFailure {
 
     /// Whether `tx_hash` is the transaction that returned the funds.
     pub fn is_refund(&self, tx_hash: Option<&str>) -> bool {
-        self.failure_status.as_deref() == Some("refund_succeeded")
+        self.failure_status.as_deref() == Some(REFUND_SUCCEEDED)
             && tx_hash.is_some()
             && self
                 .failure
@@ -61,7 +62,7 @@ impl BridgeFailure {
         match self.failure_status.as_deref()? {
             MANUAL_ACTION_REQUIRED => Some("MANUAL ACTION REQUIRED to recover funds"),
             "refund_pending" => Some("refund is pending"),
-            "refund_succeeded" => Some("funds were refunded"),
+            REFUND_SUCCEEDED => Some("funds were refunded"),
             "no_actions_required" => Some("no action required"),
             "failed" => Some("no recovery action is available"),
             _ => None,
@@ -80,12 +81,13 @@ impl BridgeFailure {
     }
 
     /// Writes nothing when there is no failure to report.
-    pub fn display_human(&self, writer: &mut dyn Write, color: bool) -> io::Result<()> {
+    pub fn display_human(
+        &self,
+        writer: &mut dyn Write,
+        color: bool,
+        already_shown: impl Fn(&str) -> bool,
+    ) -> io::Result<()> {
         use colored::Colorize;
-
-        if self.failure_status.is_none() && self.failure_reason.is_none() {
-            return Ok(());
-        }
 
         let bold = |s: &str| {
             if color {
@@ -102,12 +104,28 @@ impl BridgeFailure {
             }
         };
 
-        writeln!(writer, "\n  {}", bold("Failure"))?;
-        if let Some(status) = &self.failure_status {
-            writeln!(writer, "    {:<10} {}", "Status:", red(status))?;
+        if self.failure_status.is_some() || self.failure_reason.is_some() {
+            writeln!(writer, "\n  {}", bold("Failure"))?;
+            if let Some(status) = &self.failure_status {
+                writeln!(writer, "    {:<10} {}", "Status:", red(status))?;
+            }
+            if let Some(reason) = &self.failure_reason {
+                writeln!(writer, "    {:<10} {}", "Reason:", red(reason))?;
+            }
         }
-        if let Some(reason) = &self.failure_reason {
-            writeln!(writer, "    {:<10} {}", "Reason:", red(reason))?;
+
+        let role = if self.failure_status.as_deref() == Some(REFUND_SUCCEEDED) {
+            "Refund"
+        } else {
+            "Failure Transaction"
+        };
+        for tx in self.failure.iter().flat_map(|failure| &failure.transactions) {
+            let Some(hash) = tx.tx_hash.as_deref() else {
+                continue;
+            };
+            if !already_shown(hash) {
+                tx.display_human(writer, color, Some(role))?;
+            }
         }
 
         let recovery = self.failure.as_ref().and_then(|f| f.recovery.as_ref());

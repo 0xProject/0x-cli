@@ -125,11 +125,11 @@ fn manual_action_without_recovery() -> Value {
 fn refund_succeeded() -> Value {
     response(
         "bridge_failed",
-        vec![tx(ORIGIN_TX), tx(REFUND_TX)],
+        vec![tx(ORIGIN_TX)],
         json!({
             "status": "refund_succeeded",
             "reason": "slippage",
-            "transactions": [tx(REFUND_TX)],
+            "transactions": [tx(REFUND_TX), {"chainId": 8453, "txHash": null}],
             "recovery": recovery(Value::Null, Value::Null, json!("998000")),
         }),
     )
@@ -247,14 +247,27 @@ fn human_output_points_at_the_recovery_transaction_and_deadline() {
 
 #[test]
 fn human_output_labels_the_refund_transaction_as_a_refund() {
-    let out = MockApi::serve(vec![refund_succeeded()]).status_human();
+    let nested_only = refund_succeeded();
+    let mut repeated = nested_only.clone();
+    repeated["transactions"]
+        .as_array_mut()
+        .unwrap()
+        .push(tx(REFUND_TX));
+    let tx_line = format!("Tx:        {REFUND_TX}");
+    let explorer = format!("https://basescan.org/tx/{REFUND_TX}");
 
-    assert!(out.contains("funds were refunded"), "{out}");
-    assert!(out.contains("Refund (Base)"), "{out}");
-    assert!(!out.contains("Destination"), "{out}");
-    assert!(out.contains("Status:    refund_succeeded"), "{out}");
-    assert!(out.contains("Settled:   998000 (base units)"), "{out}");
-    assert!(!out.contains("ACTION REQUIRED"), "{out}");
+    for body in [nested_only, repeated] {
+        let out = MockApi::serve(vec![body]).status_human();
+
+        assert!(out.contains("funds were refunded"), "{out}");
+        assert_eq!(out.matches("Refund (Base)").count(), 1, "{out}");
+        assert_eq!(out.matches(tx_line.as_str()).count(), 1, "{out}");
+        assert_eq!(out.matches(explorer.as_str()).count(), 1, "{out}");
+        assert!(!out.contains("Destination"), "{out}");
+        assert!(out.contains("Status:    refund_succeeded"), "{out}");
+        assert!(out.contains("Settled:   998000 (base units)"), "{out}");
+        assert!(!out.contains("ACTION REQUIRED"), "{out}");
+    }
 }
 
 #[test]

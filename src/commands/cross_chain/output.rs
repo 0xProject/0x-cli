@@ -87,9 +87,9 @@ impl HumanDisplay for CrossChainOutput {
         if let Some(ref url) = self.origin_explorer_url {
             writeln!(writer, "  {:<14} {}", "Explorer:", url)?;
         }
-        self.failure.display_human(writer, color)?;
-
-        Ok(())
+        self.failure.display_human(writer, color, |hash| {
+            self.origin_tx_hash.as_deref() == Some(hash)
+        })
     }
 }
 

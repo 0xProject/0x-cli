@@ -36,6 +36,41 @@ pub struct StatusTransaction {
     pub timestamp: Option<u64>,
 }
 
+impl StatusTransaction {
+    pub(super) fn display_human(
+        &self,
+        writer: &mut dyn Write,
+        color: bool,
+        role: Option<&str>,
+    ) -> io::Result<()> {
+        use colored::Colorize;
+
+        if self.tx_hash.is_none() && self.explorer_url.is_none() {
+            return Ok(());
+        }
+
+        let chain_label = self.chain_name.as_deref().filter(|name| !name.is_empty());
+        let header = match (role, chain_label) {
+            (Some(role), Some(chain)) => format!("{role} ({chain})"),
+            (Some(label), None) | (None, Some(label)) => label.to_string(),
+            (None, None) => "Transaction".to_string(),
+        };
+        let header = if color {
+            header.bold().to_string()
+        } else {
+            header
+        };
+        writeln!(writer, "\n  {header}")?;
+        if let Some(hash) = &self.tx_hash {
+            writeln!(writer, "    {:<10} {hash}", "Tx:")?;
+        }
+        if let Some(url) = &self.explorer_url {
+            writeln!(writer, "    {:<10} {url}", "Explorer:")?;
+        }
+        Ok(())
+    }
+}
+
 impl HumanDisplay for StatusOutput {
     fn display_human(&self, writer: &mut dyn Write, color: bool) -> io::Result<()> {
         use colored::Colorize;
@@ -66,9 +101,6 @@ impl HumanDisplay for StatusOutput {
         // of dumping repeated "Tx:" / "Explorer:" pairs that look like a
         // bug. With a single tx (gasless) the label is still useful.
         for (i, tx) in self.transactions.iter().enumerate() {
-            if tx.tx_hash.is_none() && tx.explorer_url.is_none() {
-                continue;
-            }
             let role = match (self.transactions.len(), i) {
                 _ if self.failure.is_refund(tx.tx_hash.as_deref()) => Some("Refund"),
                 (1, _) => None,
@@ -76,30 +108,14 @@ impl HumanDisplay for StatusOutput {
                 (_, 1) => Some("Destination"),
                 (_, _) => None,
             };
-            let chain_label = tx.chain_name.as_deref().unwrap_or("");
-            let header = match (role, chain_label.is_empty()) {
-                (Some(r), false) => format!("{r} ({chain_label})"),
-                (Some(r), true) => r.to_string(),
-                (None, false) => chain_label.to_string(),
-                (None, true) => "Transaction".to_string(),
-            };
-            let header_styled = if color {
-                header.bold().to_string()
-            } else {
-                header
-            };
-            writeln!(writer, "\n  {header_styled}")?;
-            if let Some(ref hash) = tx.tx_hash {
-                writeln!(writer, "    {:<10} {hash}", "Tx:")?;
-            }
-            if let Some(ref url) = tx.explorer_url {
-                writeln!(writer, "    {:<10} {url}", "Explorer:")?;
-            }
+            tx.display_human(writer, color, role)?;
         }
 
-        self.failure.display_human(writer, color)?;
-
-        Ok(())
+        self.failure.display_human(writer, color, |hash| {
+            self.transactions
+                .iter()
+                .any(|tx| tx.tx_hash.as_deref() == Some(hash))
+        })
     }
 }
 

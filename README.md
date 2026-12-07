@@ -281,12 +281,15 @@ Nothing to configure — the keypair lives in memory only.
 # Check gasless trade status
 0x status 0xabc123... --type gasless --chain base
 
-# Poll cross-chain bridge status until complete
+# Poll until the cross-chain bridge reaches a final state
 0x status 0xdef456... --type cross-chain --chain base --poll
 
 # Custom poll interval (10 seconds)
 0x status 0xdef456... --type cross-chain --chain base --poll --poll-interval 10
 ```
+
+For a failed bridge, `0x status` shows the reason and any available recovery
+details. Run `0x status --help` for the JSON response fields.
 
 ### Pay per request (x402 / MPP)
 
@@ -414,7 +417,7 @@ On error:
 | 5 | Auth error | Update API key |
 | 6 | Validation failed (no liquidity, insufficient balance, token not supported) | Fix parameters or fund wallet |
 | 10 | Simulation failed | Inspect the error — may be transient (RPC) or real (revert); one retry ok, never loop |
-| 11 | Transaction reverted | Do NOT retry as-is |
+| 11 | Transaction reverted or bridge failed | Do NOT retry as-is |
 | 12 | Transaction pending | Poll with `0x status` |
 | 20 | User cancelled | Stop; don't re-run |
 | 25 | Preview emitted, confirmation required | Re-run with `--yes` or show the quote |

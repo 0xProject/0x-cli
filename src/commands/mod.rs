@@ -1,3 +1,4 @@
+pub mod bridge_failure;
 pub mod chains;
 pub mod config_cmd;
 pub mod cross_chain;

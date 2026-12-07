@@ -65,7 +65,7 @@ async fn run_command(
     cli: &Cli,
     output: &OutputHandler,
     global: &GlobalOpts,
-) -> Result<i32, error::CliError> {
+) -> Result<i32, Box<error::CliError>> {
     match &cli.command {
         Commands::Config { action } => match action {
             ConfigAction::Init { browser } => commands::config_cmd::run_init(output, *browser),
@@ -95,4 +95,5 @@ async fn run_command(
             SkillAction::Install { dir } => commands::skill::run_install(dir.as_deref()),
         },
     }
+    .map_err(Box::new)
 }

@@ -29,7 +29,7 @@ Every error carries: `code` (stable), `category`, `retryable`, `message`, and us
 | `TRANSACTION_REVERTED` | execution | 11 | no | On-chain revert — don't retry as-is; explain to the user. |
 | `TRANSACTION_TIMEOUT` | execution | 12 | yes | Tx may still land — poll `0x status` before doing anything else. |
 | `QUOTE_EXPIRED` | execution | 1 | yes | Fetch a fresh quote (just re-run). |
-| `BRIDGE_FAILED` | bridge | 1 | no | Check `data.failure.status` and `data.failure_reason` via `0x status`. |
+| `BRIDGE_FAILED` | bridge | 1 | no | See [Tracking the bridge](cross-chain.md#tracking-the-bridge) for failure details and recovery. |
 | `BRIDGE_TIMEOUT` | bridge | 12 | yes | Bridge in flight — keep polling `0x status --type cross-chain`. |
 | `USER_CANCELLED` | input | 20 | no | The user said no. Stop. |
 | `PAYMENT_CHALLENGE_INVALID` | payment | 40 | no | The agent gateway's 402 offered no scheme the CLI can pay (`--pay`). Nothing spent — report it. |
@@ -49,11 +49,4 @@ A simulation failure is **ambiguous**: it can be a transient infrastructure issu
 
 ## Pending work (exit 12) — poll, don't panic
 
-Gasless swaps and cross-chain bridges return exit 12 when submitted but not yet terminal. The lookup key is in `data` (`trade_hash` for gasless, `origin_tx_hash` for cross-chain):
-
-```bash
-0x status <trade_hash> --type gasless --chain base --poll -o json-envelope
-0x status <origin_tx_hash> --type cross-chain --chain base --poll -o json-envelope
-```
-
-Exit 0 = confirmed/filled; exit 11 = reverted/failed. Always pass `--type` — the two hash kinds are visually identical.
+See [Polling a pending trade](gasless.md#polling-a-pending-trade) or [Tracking the bridge](cross-chain.md#tracking-the-bridge) for the lookup key and how to interpret the result.

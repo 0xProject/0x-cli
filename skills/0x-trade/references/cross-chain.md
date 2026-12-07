@@ -63,20 +63,21 @@ Some Solana-origin routes (Circle CCTP: `circle_forwarder_fast`, `circle_forward
 
 ## Tracking the bridge
 
-A successful origin transaction usually exits **12** (bridge still in flight) with `data.origin_tx_hash`. Poll:
+`0x cross-chain` tracks the bridge after submitting the origin transaction. A terminal failure exits **11** with the origin hash in `data.origin_tx_hash` and any available failure details. A tracking timeout exits **12** with the origin hash in the error message. Use that hash for later checks:
 
 ```bash
 0x status <origin_tx_hash> --type cross-chain --chain base --poll -o json-envelope
 ```
 
 - `--chain` is the **origin** chain.
-- `status` exits 0 whenever the lookup works, so read `data.successful`. `data.transactions[]` lists per-chain tx hashes with explorer URLs.
-- `data.status: bridge_failed` is terminal. Read `data.failure.status` and `data.failure_reason`, and tell the user what happens to the funds:
+- A completed `0x status` lookup exits **0**, even if the bridge failed. Use `data.terminal` and `data.successful` to interpret the bridge outcome. `data.transactions[]` lists per-chain transaction hashes and any explorer links.
+- `data.status: bridge_failed` is terminal. Read `data.failure.status` and use `data.failure.reason` when present, with `data.failure_reason` as the legacy fallback. Tell the user what happens to the funds:
 
 | `failure.status` | Meaning | What to do |
 |---|---|---|
 | `manual_action_required` | Funds are not recovered automatically | Tell the user at once. If `data.failure.recovery.manual_transaction` exists, they submit it (before `recovery.deadline`, if set); otherwise they contact 0x support with the origin tx hash. |
 | `refund_pending` | Refund not landed yet | Check `0x status` again later; `--poll` does not wait for it. |
-| `refund_succeeded` | Funds returned | Refund tx is in `data.failure.transactions[]`. |
+| `refund_succeeded` | Funds returned | Look for the refund hash and explorer link in `data.failure.transactions[]` or under **Refund** in human output. |
 | `no_actions_required` / `failed` | Nothing for the user to do | Report the failure and reason. |
-- Bridges can take minutes — prefer `--poll` over re-invoking, and surface `estimated_time_seconds` to the user up front.
+
+Bridges can take minutes. Use `--poll` while the bridge is in progress, and share the quote's `estimated_time_seconds` with the user up front.

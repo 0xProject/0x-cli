@@ -214,7 +214,7 @@ fn human_output_makes_required_manual_action_unmistakable() {
 
 #[test]
 fn human_output_points_at_the_recovery_transaction_and_deadline() {
-    let body = response(
+    let mut body = response(
         "bridge_failed",
         vec![tx(ORIGIN_TX)],
         json!({
@@ -228,15 +228,19 @@ fn human_output_points_at_the_recovery_transaction_and_deadline() {
             ),
         }),
     );
+    body["failureReason"] = json!("legacy_summary");
     let api = MockApi::serve(vec![body]);
 
     let out = api.status_human();
+    assert!(out.contains("Reason:    out_of_gas"), "{out}");
     assert!(out.contains("Chain:     Base"), "{out}");
     assert!(out.contains("Amount:    1000000 (base units)"), "{out}");
     assert!(out.contains("Deadline:  1798761600 (unix time)"), "{out}");
     assert!(out.contains("failure.recovery.manual_transaction"), "{out}");
 
     let data = api.status_json(&[]);
+    assert_eq!(data["failure_reason"], "legacy_summary");
+    assert_eq!(data["failure"]["reason"], "out_of_gas");
     assert_eq!(
         data["failure"]["recovery"]["manual_transaction"]["details"]["data"],
         "0xdeadbeef"
@@ -287,7 +291,7 @@ fn poll_stops_while_a_refund_is_still_pending() {
     let body = response(
         "bridge_failed",
         vec![tx(ORIGIN_TX)],
-        json!({"status": "refund_pending", "reason": "expired", "transactions": [], "recovery": null}),
+        json!({"status": "refund_pending", "reason": "expired", "recovery": {"estimatedTimeSeconds": 90}}),
     );
     let api = MockApi::serve(vec![body]);
 
@@ -295,9 +299,11 @@ fn poll_stops_while_a_refund_is_still_pending() {
 
     assert_eq!(data["terminal"], true);
     assert_eq!(data["failure"]["status"], "refund_pending");
+    assert_eq!(data["failure"]["recovery"]["estimated_time_seconds"], 90);
     assert_eq!(api.requests.load(Ordering::SeqCst), 1);
 
     let out = api.status_human();
     assert!(out.contains("refund is pending"), "{out}");
+    assert!(out.contains("Estimate:  90 seconds"), "{out}");
     assert!(out.contains("Run `0x status` again"), "{out}");
 }

@@ -47,6 +47,13 @@ impl BridgeFailure {
         self.failure.as_ref()?.status.as_deref()
     }
 
+    fn reason(&self) -> Option<&str> {
+        self.failure
+            .as_ref()
+            .and_then(|failure| failure.reason.as_deref())
+            .or(self.failure_reason.as_deref())
+    }
+
     /// Whether `tx_hash` is the transaction that returned the funds.
     pub fn is_refund(&self, tx_hash: Option<&str>) -> bool {
         self.status() == Some(REFUND_SUCCEEDED)
@@ -73,7 +80,7 @@ impl BridgeFailure {
     /// One line for places that can only carry a message, such as warnings.
     pub fn summary(&self) -> Option<String> {
         let outcome = self.outcome().or_else(|| self.status());
-        match (outcome, self.failure_reason.as_deref()) {
+        match (outcome, self.reason()) {
             (Some(o), Some(r)) => Some(format!("Bridge failed: {o} (reason: {r})")),
             (Some(o), None) => Some(format!("Bridge failed: {o}")),
             (None, Some(r)) => Some(format!("Bridge failed (reason: {r})")),
@@ -106,12 +113,13 @@ impl BridgeFailure {
         };
 
         let status = self.status();
-        if status.is_some() || self.failure_reason.is_some() {
+        let reason = self.reason();
+        if status.is_some() || reason.is_some() {
             writeln!(writer, "\n  {}", bold("Failure"))?;
             if let Some(status) = status {
                 writeln!(writer, "    {:<10} {}", "Status:", red(status))?;
             }
-            if let Some(reason) = &self.failure_reason {
+            if let Some(reason) = reason {
                 writeln!(writer, "    {:<10} {}", "Reason:", red(reason))?;
             }
         }
@@ -121,7 +129,11 @@ impl BridgeFailure {
         } else {
             "Failure Transaction"
         };
-        for tx in self.failure.iter().flat_map(|failure| &failure.transactions) {
+        for tx in self
+            .failure
+            .iter()
+            .flat_map(|failure| &failure.transactions)
+        {
             let Some(hash) = tx.tx_hash.as_deref() else {
                 continue;
             };
@@ -145,6 +157,9 @@ impl BridgeFailure {
             }
             if let Some(settled) = &r.settled_amount {
                 writeln!(writer, "    {:<10} {settled} (base units)", "Settled:")?;
+            }
+            if let Some(seconds) = r.estimated_time_seconds {
+                writeln!(writer, "    {:<10} {seconds} seconds", "Estimate:")?;
             }
             if let Some(deadline) = r.deadline {
                 writeln!(writer, "    {:<10} {deadline} (unix time)", "Deadline:")?;

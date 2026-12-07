@@ -307,9 +307,8 @@ impl CrossChainStatusResponse {
             .or_else(|| self.failure.as_ref()?.reason.as_deref())
     }
 
-    /// `bridge_failed` is final even while `failure.status` is
-    /// `refund_pending` or `manual_action_required`: neither resolves on any
-    /// schedule a poll could wait for.
+    /// `bridge_failed` ends bridge polling even if refund or manual recovery
+    /// is still pending. Recovery progresses separately from the bridge.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.as_str(),

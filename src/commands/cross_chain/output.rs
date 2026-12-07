@@ -4,6 +4,7 @@
 use crate::api::cross_chain::{CrossChainQuote, CrossChainQuotesResponse};
 use crate::api::types::{compute_rate, RouteSource, TokenAmount, TokenInfo};
 use crate::chain;
+use crate::commands::bridge_failure::BridgeFailure;
 use crate::output::trade::SideMeta;
 use crate::output::HumanDisplay;
 use serde::Serialize;
@@ -32,22 +33,32 @@ pub struct CrossChainOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_explorer_url: Option<String>,
     pub dry_run: bool,
+    #[serde(flatten)]
+    pub failure: BridgeFailure,
 }
 
 impl HumanDisplay for CrossChainOutput {
     fn display_human(&self, writer: &mut dyn Write, color: bool) -> io::Result<()> {
         use colored::Colorize;
 
+        let failed = !self.dry_run && self.terminal && !self.successful;
         let title = if self.dry_run {
             "Cross-Chain Swap (Dry Run)"
         } else if self.successful {
             "Cross-Chain Swap Complete"
+        } else if failed {
+            "Cross-Chain Swap Failed"
         } else {
             "Cross-Chain Swap Status"
         };
 
         if color {
-            writeln!(writer, "\n  {}", title.bold().green())?;
+            let title = if failed {
+                title.bold().red()
+            } else {
+                title.bold().green()
+            };
+            writeln!(writer, "\n  {title}")?;
         } else {
             writeln!(writer, "\n  {title}")?;
         }
@@ -76,6 +87,7 @@ impl HumanDisplay for CrossChainOutput {
         if let Some(ref url) = self.origin_explorer_url {
             writeln!(writer, "  {:<14} {}", "Explorer:", url)?;
         }
+        self.failure.display_human(writer, color)?;
 
         Ok(())
     }
@@ -392,6 +404,7 @@ pub(super) fn cross_chain_output(
         origin_tx_hash,
         origin_explorer_url,
         dry_run,
+        failure: BridgeFailure::default(),
     }
 }
 
@@ -399,7 +412,8 @@ pub(super) fn cross_chain_output(
 mod tests {
     use super::*;
     use crate::api::cross_chain::{
-        CrossChainQuote, CrossChainStep, CrossChainTransaction, CrossChainTxDetails,
+        CrossChainQuote, CrossChainStatusResponse, CrossChainStep, CrossChainTransaction,
+        CrossChainTxDetails,
     };
     use crate::token_cache::TokenMeta;
 
@@ -439,6 +453,47 @@ mod tests {
             estimated_time_seconds: Some(1),
             quote_id: None,
         }
+    }
+
+    #[test]
+    fn failed_swap_reports_the_bridge_failure() {
+        let status: CrossChainStatusResponse = serde_json::from_value(serde_json::json!({
+            "status": "bridge_failed",
+            "failure": {"status": "manual_action_required", "reason": "slippage", "recovery": null},
+        }))
+        .unwrap();
+        let side = SideMeta::from_meta("0xaaaa".into(), None);
+        let base = chain::resolve_chain("base").unwrap();
+        let failure = BridgeFailure::from_response(&status);
+        assert_eq!(
+            failure.summary().as_deref(),
+            Some("Bridge failed: MANUAL ACTION REQUIRED to recover funds (reason: slippage)")
+        );
+        let output = CrossChainOutput {
+            failure,
+            ..cross_chain_output(
+                base,
+                base,
+                &side,
+                &side,
+                &quote_with_steps(vec![]),
+                &status.status,
+                true,
+                false,
+                None,
+                false,
+            )
+        };
+
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(json["failure_status"], "manual_action_required");
+        assert_eq!(json["failure_reason"], "slippage");
+
+        let mut human = Vec::new();
+        output.display_human(&mut human, false).unwrap();
+        let human = String::from_utf8(human).unwrap();
+        assert!(human.contains("Cross-Chain Swap Failed"), "{human}");
+        assert!(human.contains("ACTION REQUIRED"), "{human}");
     }
 
     #[test]

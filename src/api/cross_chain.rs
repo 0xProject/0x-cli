@@ -225,8 +225,11 @@ pub struct CrossChainStatusResponse {
     pub status: String,
     #[serde(default)]
     pub transactions: Vec<CrossChainStatusTx>,
+    /// Legacy flat field; the API now reports the reason inside `failure`.
     #[serde(default)]
     pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub failure: Option<CrossChainFailure>,
     #[serde(default)]
     pub bridge: Option<String>,
     #[serde(default)]
@@ -243,7 +246,74 @@ pub struct CrossChainStatusTx {
     pub timestamp: Option<u64>,
 }
 
+/// Why a bridge failed and what happens to the funds. `status` and `reason`
+/// stay strings so a value added by the API is shown instead of failing the
+/// whole status check.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossChainFailure {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub transactions: Vec<CrossChainStatusTx>,
+    #[serde(default)]
+    pub recovery: Option<CrossChainRecovery>,
+}
+
+/// Read in the API's camelCase, written in the CLI's snake_case output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
+pub struct CrossChainRecovery {
+    #[serde(
+        default,
+        deserialize_with = "chain_id_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_time_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
+    /// Passed through verbatim so it can be submitted as the API built it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_transaction: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_amount: Option<String>,
+}
+
+/// Chain ids arrive as a JSON number (EVM) or a string ("solana").
+pub(crate) fn chain_id_to_string(v: &serde_json::Value) -> Option<String> {
+    v.as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| v.as_str().map(str::to_string))
+}
+
+fn chain_id_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(d)?
+        .as_ref()
+        .and_then(chain_id_to_string))
+}
+
 impl CrossChainStatusResponse {
+    pub fn failure_status(&self) -> Option<&str> {
+        self.failure.as_ref()?.status.as_deref()
+    }
+
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.failure_reason
+            .as_deref()
+            .or_else(|| self.failure.as_ref()?.reason.as_deref())
+    }
+
+    /// `bridge_failed` is final even while `failure.status` is
+    /// `refund_pending` or `manual_action_required`: neither resolves on any
+    /// schedule a poll could wait for.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.status.as_str(),

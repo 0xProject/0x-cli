@@ -70,6 +70,13 @@ A successful origin transaction usually exits **12** (bridge still in flight) wi
 ```
 
 - `--chain` is the **origin** chain.
-- Exits 0 when the bridge fills (`data.successful: true`); `data.transactions[]` lists per-chain tx hashes with explorer URLs.
-- Exits 11 if the bridge fails or the origin tx reverted; `data.failure_reason` explains why.
+- `status` exits 0 whenever the lookup works, so read `data.successful`. `data.transactions[]` lists per-chain tx hashes with explorer URLs.
+- `data.status: bridge_failed` is terminal. Read `data.failure_status` and `data.failure_reason`, and tell the user what happens to the funds:
+
+| `failure_status` | Meaning | What to do |
+|---|---|---|
+| `manual_action_required` | Funds are not recovered automatically | Tell the user at once. If `data.failure.recovery.manual_transaction` exists, they submit it (before `recovery.deadline`, if set); otherwise they contact 0x support with the origin tx hash. |
+| `refund_pending` | Refund not landed yet | Check `0x status` again later; `--poll` does not wait for it. |
+| `refund_succeeded` | Funds returned | Refund tx is in `data.failure.transactions[]`. |
+| `no_actions_required` / `failed` | Nothing for the user to do | Report the failure and reason. |
 - Bridges can take minutes — prefer `--poll` over re-invoking, and surface `estimated_time_seconds` to the user up front.

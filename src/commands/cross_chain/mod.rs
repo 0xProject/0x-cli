@@ -10,6 +10,7 @@ pub use output::{CrossChainDryRunOutput, CrossChainOutput, DryRunQuote, DryRunSt
 
 use crate::chain;
 use crate::cli::{CrossChainArgs, QuoteSort};
+use crate::commands::bridge_failure::BridgeFailure;
 use crate::config;
 use crate::confirm::{confirm_or_preview, ConfirmFlow, TradeSummary};
 use crate::error::{CliError, ErrorCode};
@@ -417,7 +418,7 @@ pub async fn run(
         |s| s.is_terminal(),
         || {
             format!(
-                "Bridge not complete after 10 min. Track with: 0x status {origin_tx_hash} --type cross-chain --chain {} --poll",
+                "Bridge not complete after 60 min. Track with: 0x status {origin_tx_hash} --type cross-chain --chain {} --poll",
                 args.from
             )
         },
@@ -427,29 +428,33 @@ pub async fn run(
     drop(spinner);
 
     let origin_explorer_url = origin.explorer_tx_url(&origin_tx_hash);
-    let result = cross_chain_output(
-        origin,
-        destination,
-        &sell,
-        &buy,
-        selected,
-        &final_status.status,
-        final_status.is_terminal(),
-        final_status.is_successful(),
-        Some((origin_tx_hash, origin_explorer_url)),
-        false,
-    );
+    let failure = BridgeFailure::from_response(&final_status);
 
     let mut warnings = metadata_warnings;
     if !final_status.is_successful() {
         warnings.push(Warning {
             code: "BRIDGE_FAILED".into(),
-            message: final_status
-                .failure_reason
-                .clone()
+            message: failure
+                .summary()
                 .unwrap_or_else(|| format!("Bridge ended with status: {}", final_status.status)),
         });
     }
+
+    let result = CrossChainOutput {
+        failure,
+        ..cross_chain_output(
+            origin,
+            destination,
+            &sell,
+            &buy,
+            selected,
+            &final_status.status,
+            final_status.is_terminal(),
+            final_status.is_successful(),
+            Some((origin_tx_hash, origin_explorer_url)),
+            false,
+        )
+    };
 
     let exit_code = if final_status.is_successful() { 0 } else { 11 };
     Ok(output.emit_success("cross-chain", &result, metadata, warnings, exit_code))

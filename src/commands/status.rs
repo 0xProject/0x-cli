@@ -1,6 +1,8 @@
+use crate::api::cross_chain::{chain_id_to_string, CrossChainStatusTx};
 use crate::api::ApiClient;
 use crate::chain;
 use crate::cli::{StatusArgs, StatusType};
+use crate::commands::bridge_failure::BridgeFailure;
 use crate::config;
 use crate::error::{CliError, ErrorCode};
 use crate::output::envelope::Metadata;
@@ -16,8 +18,8 @@ pub struct StatusOutput {
     pub terminal: bool,
     pub successful: bool,
     pub transactions: Vec<StatusTransaction>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_reason: Option<String>,
+    #[serde(flatten)]
+    pub failure: BridgeFailure,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,6 +70,7 @@ impl HumanDisplay for StatusOutput {
                 continue;
             }
             let role = match (self.transactions.len(), i) {
+                _ if self.failure.is_refund(tx.tx_hash.as_deref()) => Some("Refund"),
                 (1, _) => None,
                 (_, 0) => Some("Origin"),
                 (_, 1) => Some("Destination"),
@@ -94,14 +97,7 @@ impl HumanDisplay for StatusOutput {
             }
         }
 
-        if let Some(ref reason) = self.failure_reason {
-            writeln!(writer)?;
-            if color {
-                writeln!(writer, "  Reason: {}", reason.red())?;
-            } else {
-                writeln!(writer, "  Reason: {reason}")?;
-            }
-        }
+        self.failure.display_human(writer, color)?;
 
         Ok(())
     }
@@ -230,7 +226,7 @@ fn gasless_to_output(
         terminal: resp.is_terminal(),
         successful: resp.is_successful(),
         transactions,
-        failure_reason: None,
+        failure: BridgeFailure::default(),
     }
 }
 
@@ -295,37 +291,9 @@ async fn run_cross_chain_status(
 }
 
 fn cross_chain_to_output(resp: &crate::api::cross_chain::CrossChainStatusResponse) -> StatusOutput {
-    // The cross-chain status API returns `chain_id` as either a JSON number
-    // (EVM) or a JSON string ("solana"); accept both.
-    fn chain_id_to_string(v: &serde_json::Value) -> Option<String> {
-        v.as_u64()
-            .map(|n| n.to_string())
-            .or_else(|| v.as_str().map(|s| s.to_string()))
-    }
+    let transactions = resp.transactions.iter().map(status_transaction).collect();
 
-    let transactions = resp
-        .transactions
-        .iter()
-        .map(|t| {
-            let chain_id_str = t.chain_id.as_ref().and_then(chain_id_to_string);
-            let resolved = chain_id_str
-                .as_deref()
-                .and_then(|id| chain::resolve_chain(id).ok());
-            let chain_name = resolved.map(|c| c.display_name.to_string());
-            let explorer_url = match (&resolved, &t.tx_hash) {
-                (Some(c), Some(hash)) => Some(c.explorer_tx_url(hash)),
-                _ => None,
-            };
-            StatusTransaction {
-                chain_id: chain_id_str,
-                chain_name,
-                tx_hash: t.tx_hash.clone(),
-                explorer_url,
-                timestamp: t.timestamp,
-            }
-        })
-        .collect();
-
+    let failure = BridgeFailure::from_response(resp);
     let status_detail = match resp.status.as_str() {
         "origin_tx_pending" => "Origin transaction is pending",
         "origin_tx_succeeded" => "Origin transaction succeeded",
@@ -340,10 +308,33 @@ fn cross_chain_to_output(resp: &crate::api::cross_chain::CrossChainStatusRespons
 
     StatusOutput {
         status: resp.status.clone(),
-        status_detail: status_detail.to_string(),
+        status_detail: match failure.outcome() {
+            Some(outcome) if resp.status == "bridge_failed" => {
+                format!("{status_detail} - {outcome}")
+            }
+            _ => status_detail.to_string(),
+        },
         terminal: resp.is_terminal(),
         successful: resp.is_successful(),
         transactions,
-        failure_reason: resp.failure_reason.clone(),
+        failure,
+    }
+}
+
+pub(crate) fn status_transaction(t: &CrossChainStatusTx) -> StatusTransaction {
+    let chain_id = t.chain_id.as_ref().and_then(chain_id_to_string);
+    let resolved = chain_id
+        .as_deref()
+        .and_then(|id| chain::resolve_chain(id).ok());
+    let explorer_url = match (&resolved, &t.tx_hash) {
+        (Some(c), Some(hash)) => Some(c.explorer_tx_url(hash)),
+        _ => None,
+    };
+    StatusTransaction {
+        chain_id,
+        chain_name: resolved.map(|c| c.display_name.to_string()),
+        tx_hash: t.tx_hash.clone(),
+        explorer_url,
+        timestamp: t.timestamp,
     }
 }

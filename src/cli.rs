@@ -224,7 +224,9 @@ pub enum Commands {
             \x20   successful              bool\n\
             \x20   origin_tx_hash          string? Origin-chain tx hash\n\
             \x20   origin_explorer_url     string? Origin block-explorer link\n\
-            \x20   dry_run                 bool"
+            \x20   dry_run                 bool\n\
+            \x20   failure_status, failure_reason, failure\n\
+            \x20                           Present only on a failed bridge (see '0x status --help')"
     )]
     CrossChain(CrossChainArgs),
 
@@ -251,7 +253,15 @@ pub enum Commands {
             \x20   terminal         bool    Whether status is a final state\n\
             \x20   successful       bool    Whether the final state is success\n\
             \x20   transactions     array   [{chain_id?, chain_name?, tx_hash?, explorer_url?, timestamp?}]\n\
-            \x20   failure_reason   string? Present only on failed cross-chain bridges"
+            \x20   failure_status   string? refund_pending | refund_succeeded | manual_action_required |\n\
+            \x20                            no_actions_required | failed\n\
+            \x20   failure_reason   string? Why the bridge failed, e.g. slippage, expired, out_of_gas\n\
+            \x20   failure          object? {status, reason, transactions, recovery?}\n\
+            \x20                            recovery: {chain_id?, token?, amount?, estimated_time_seconds?,\n\
+            \x20                            deadline?, manual_transaction?, settled_amount?}\n\n\
+            \x20   The failure fields appear only on failed cross-chain bridges. A bridge_failed\n\
+            \x20   status is terminal, so --poll stops there even when failure_status is\n\
+            \x20   refund_pending (check again later) or manual_action_required (act on it)."
     )]
     Status(StatusArgs),
 

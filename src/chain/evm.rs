@@ -366,7 +366,13 @@ impl EvmExecutor {
 
         // Step 5: Wait for receipt with explicit timeout
         on_status("Waiting for confirmation...");
-        let receipt = tokio::time::timeout(Duration::from_secs(120), pending.get_receipt()).await;
+        let receipt = tokio::select! {
+            biased;
+            result = tokio::time::timeout(Duration::from_secs(120), pending.get_receipt()) => result,
+            () = crate::api::poll::interrupted() => {
+                return Err(receipt_unknown(tx_hash, "Transaction sent. Confirmation interrupted.".into()));
+            }
+        };
 
         let receipt = match receipt {
             Ok(Ok(r)) => r,

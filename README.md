@@ -430,6 +430,11 @@ Use `error.details.tx_hash` to check the transaction on its block explorer. For 
 or Gasless trade, follow the `0x status` command in `error.suggestion`. Gasless uses
 `error.details.trade_hash`. A standalone `status` lookup is safe to repeat.
 
+If you press Ctrl-C or send SIGTERM on Unix while waiting for an EVM swap receipt,
+bridge status or Gasless status, the CLI returns the same pending result. A timeout
+wrapper may report its own exit code (such as 124). Read the JSON before deciding
+what to do next. A forced kill (SIGKILL) cannot produce a final result.
+
 Each error includes a stable `code` string, `category`, and `retryable` boolean.
 
 | Code | Category | Retryable |

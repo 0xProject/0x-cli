@@ -5,6 +5,25 @@ use crate::error::{CliError, ErrorCode};
 use std::future::Future;
 use std::time::Duration;
 
+/// Listen only while waiting for an already submitted trade. GNU timeout
+/// sends SIGTERM on Unix, while Ctrl-C uses the platform interrupt handler.
+pub(crate) async fn interrupted() {
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        signal(SignalKind::terminate()).ok()?.recv().await
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<Option<()>>();
+
+    tokio::select! {
+        Ok(()) = tokio::signal::ctrl_c() => {}
+        Some(()) = terminate => {}
+        // A missing signal handler must not cancel the confirmation.
+        else => std::future::pending().await,
+    }
+}
+
 /// Polling parameters. Defaults to 5 s interval, 10 min max-elapsed — the
 /// historical cross-chain / gasless behaviour. Override either field as
 /// needed; e.g. `0x status` honours the user's `--poll-interval` flag.
@@ -76,6 +95,7 @@ impl Submitted<'_> {
         on_status: impl Fn(u64, &T),
         mut fetch: F,
         is_terminal: impl Fn(&T) -> bool,
+        interrupt: impl Future<Output = ()>,
     ) -> Result<T, CliError>
     where
         F: FnMut() -> Fut,
@@ -101,10 +121,14 @@ impl Submitted<'_> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         };
-        let reason = match tokio::time::timeout(budget, poll).await {
-            Ok(Ok(status)) => return Ok(status),
-            Ok(Err(code)) => format!("status lookup failed ({code})"),
-            Err(_) => format!("status still unknown after {}s", budget.as_secs()),
+        let reason = tokio::select! {
+            biased;
+            result = poll => match result {
+                Ok(status) => return Ok(status),
+                Err(code) => format!("status lookup failed ({code})"),
+            },
+            () = tokio::time::sleep(budget) => format!("status still unknown after {}s", budget.as_secs()),
+            () = interrupt => "tracking interrupted before confirmation".into(),
         };
         Err(match self {
             Self::Bridge { tx_hash, chain } => CliError::Transaction {
@@ -154,6 +178,7 @@ mod tests {
             |_, _| {},
             || std::future::ready(reads.next().unwrap()),
             |done| *done,
+            std::future::pending(),
         )
         .await;
         assert!(result.unwrap());
@@ -180,6 +205,7 @@ mod tests {
                 }
             },
             |_| false,
+            std::future::pending(),
         )
         .await
         .unwrap_err();
@@ -207,6 +233,7 @@ mod tests {
             |_, _: &()| {},
             || std::future::ready(Err(CliError::api_key_missing())),
             |_| false,
+            std::future::pending(),
         )
         .await
         .unwrap_err();
@@ -220,5 +247,26 @@ mod tests {
             .suggestion
             .unwrap()
             .contains("0x status 0xdef --type gasless --chain 8453 --poll"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupt_during_status_read_keeps_the_original_transaction() {
+        let error = Submitted::Bridge {
+            tx_hash: "0xabc",
+            chain: "base",
+        }
+        .poll(
+            |_, _: &()| {},
+            std::future::pending,
+            |_| false,
+            std::future::ready(()),
+        )
+        .await
+        .unwrap_err();
+        let detail = ErrorDetail::from(&error);
+        assert_eq!(error.exit_code(), 12);
+        assert!(detail.message.contains("interrupted"));
+        assert!(!detail.retryable);
+        assert_eq!(detail.details.unwrap()["tx_hash"], "0xabc");
     }
 }

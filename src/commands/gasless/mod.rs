@@ -265,6 +265,7 @@ async fn poll_gasless_status(
         },
         || client.get_gasless_status(trade_hash, chain_id),
         |s| s.is_terminal(),
+        crate::api::poll::interrupted(),
     )
     .await
 }

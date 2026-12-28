@@ -51,4 +51,6 @@ A simulation failure is **ambiguous**: it can be a transient infrastructure issu
 
 Never repeat a trade while its outcome is unknown. A submitted trade returns `retryable: false` on exit 12. For a regular swap or token approval, check `error.details.tx_hash` on its block explorer. Only Gasless and bridge transfers support `0x status`.
 
+If a timeout wrapper reports exit 124, check stdout for the CLI's exit-12 JSON. If the process was killed before it wrote a result, verify the original transaction in the wallet or on the block explorer before taking any further action.
+
 See [Polling a pending trade](gasless.md#polling-a-pending-trade) or [Tracking the bridge](cross-chain.md#tracking-the-bridge) for the lookup key and how to interpret the result.

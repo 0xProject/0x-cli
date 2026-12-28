@@ -416,6 +416,7 @@ pub async fn run(
         },
         || client.get_cross_chain_status(&origin_chain_id, &origin_tx_hash),
         |s| s.is_terminal(),
+        crate::api::poll::interrupted(),
     )
     .await?;
 

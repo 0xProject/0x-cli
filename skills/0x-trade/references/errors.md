@@ -31,7 +31,7 @@ Every error carries: `code` (stable), `category`, `retryable`, `message`, and us
 | `QUOTE_EXPIRED` | execution | 1 | yes | Fetch a fresh quote (just re-run). |
 | `BRIDGE_FAILED` | bridge | 1 | no | See [Tracking the bridge](cross-chain.md#tracking-the-bridge) for failure details and recovery. |
 | `BRIDGE_TIMEOUT` | bridge | 12 | yes for `status` only | Track the origin transaction with `0x status --type cross-chain`. |
-| `USER_CANCELLED` | input | 20 | no | The user said no. Stop. |
+| `USER_CANCELLED` | input | 20 | no | The user declined confirmation or interrupted EVM preparation. Stop and report any confirmed `approval_tx_hash`. |
 | `PAYMENT_CHALLENGE_INVALID` | payment | 40 | no | The agent gateway's 402 offered no scheme the CLI can pay (`--pay`). Nothing spent — report it. |
 | `PAYMENT_EXCEEDS_LIMIT` | payment | 41 | no | Required payment exceeded `--max-payment`; the CLI refused to sign. **Nothing spent.** Raise the cap only if the amount is expected. |
 | `PAYMENT_SIGNING_FAILED` | payment | 42 | no | Signing the x402 payment authorization failed — verify the configured payment wallet. Nothing spent. |

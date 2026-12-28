@@ -199,6 +199,7 @@ pub async fn run(
     }
 
     // Step 4: Handle allowance if needed (EVM origin)
+    let mut interrupt = std::pin::pin!(crate::api::poll::interrupted());
     let mut approval_hash = None;
     if let Some(ref issues) = selected.issues {
         if let Some(ref allowance) = issues.allowance {
@@ -227,6 +228,7 @@ pub async fn run(
                     &|status| {
                         output.info(status);
                     },
+                    &mut interrupt,
                 )
                 .await
                 .map_err(|e| origin_rpc.enrich_rpc_error(e, origin))?;
@@ -249,17 +251,13 @@ pub async fn run(
         })?;
         let rpc = config::resolve_rpc(global.rpc_url.as_deref(), &config, origin)?;
 
-        // Same reasoning as the ensure_allowance call above — EVM signer
+        // Same reasoning as the approve_if_needed call above — EVM signer
         // implies EVM chain implies Some numeric id.
         let origin_chain_id = origin.evm_chain_id()?;
-        let result = crate::chain::evm::EvmExecutor::execute_swap(
+        let result = crate::chain::evm::EvmExecutor::send_swap(
             &rpc.url,
             origin_chain_id,
             signer.clone(),
-            &args.sell,
-            None, // Already handled allowance
-            &selected.sell_amount,
-            crate::cli::ApprovalStrategy::Exact,
             details.to.as_deref().unwrap_or_default(),
             details.data.as_deref().unwrap_or_default(),
             details.value.as_deref().unwrap_or("0"),
@@ -273,6 +271,7 @@ pub async fn run(
             &|status| {
                 spinner.set_message(status.to_string());
             },
+            &mut interrupt,
         )
         .await
         .map_err(|mut e| {
@@ -438,7 +437,7 @@ pub async fn run(
         },
         || client.get_cross_chain_status(&origin_chain_id, &origin_tx_hash),
         |s| s.is_terminal(),
-        crate::api::poll::interrupted(),
+        interrupt,
     )
     .await?;
 

@@ -100,7 +100,7 @@ On error, `status` is `"error"` and a structured `error` object replaces `data`:
 | 10 | Simulation failed | May be transient (RPC hiccup) or real (revert path). Check `error.message` and balances; one retry is reasonable, never loop. |
 | 11 | Transaction reverted on-chain | Don't retry as-is; explain to the user. |
 | 12 | Outcome unknown | Do not resubmit. Check `error.details.tx_hash` on the block explorer. For bridges and Gasless trades follow the `0x status` suggestion. |
-| 20 | User declined the confirmation prompt | Stop; don't re-run. |
+| 20 | User declined confirmation or interrupted EVM preparation | Stop. Report `error.details.approval_tx_hash` if an approval already confirmed. |
 | 40 | Agent-payment challenge invalid (`--pay`) — no payable scheme offered | Nothing spent; report it. |
 | 41 | Payment exceeded `--max-payment` — refused before signing | **Nothing spent.** Only raise the cap if the amount is expected. |
 | 42 | Payment signing failed | Verify the payment wallet; nothing spent. |

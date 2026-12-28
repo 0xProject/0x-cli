@@ -1,12 +1,15 @@
 use crate::api::solana_swap::{ApiInstruction, SolanaSwapResponse};
 use crate::chain::retry::{with_retry, DEFAULT_RPC_RETRIES};
 use crate::error::{CliError, ErrorCode};
+use solana_client::client_error::ClientErrorKind;
 use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_client::rpc_request::RpcError;
 use solana_sdk::address_lookup_table::AddressLookupTableAccount;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::instruction::{AccountMeta, Instruction};
 use solana_sdk::message::{v0::Message as MessageV0, VersionedMessage};
 use solana_sdk::pubkey::Pubkey;
+use solana_sdk::signature::Signature;
 use solana_sdk::signer::keypair::Keypair;
 use solana_sdk::signer::Signer;
 use solana_sdk::transaction::VersionedTransaction;
@@ -132,8 +135,9 @@ pub async fn execute_solana_swap(
     // failure. The blockhash itself rotates ~every 400ms, so the value may
     // shift between attempts — that's fine, we only need a recent one.
     on_status("Fetching blockhash...");
-    let blockhash = with_retry(DEFAULT_RPC_RETRIES, || async {
-        rpc.get_latest_blockhash().await
+    let (blockhash, last_valid_height) = with_retry(DEFAULT_RPC_RETRIES, || async {
+        rpc.get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
+            .await
     })
     .await
     .map_err(|e| CliError::Transaction {
@@ -200,52 +204,117 @@ pub async fn execute_solana_swap(
         return Ok(SolanaSwapResult::DryRun);
     }
 
-    // Step 7: Send
+    submit_swap(&rpc, &tx, last_valid_height, on_status).await
+}
+
+async fn submit_swap(
+    rpc: &RpcClient,
+    tx: &VersionedTransaction,
+    last_valid_height: u64,
+    on_status: &dyn Fn(&str),
+) -> Result<SolanaSwapResult, CliError> {
     on_status("Sending transaction...");
-    let signature = rpc
-        .send_transaction(&tx)
-        .await
-        .map_err(|e| CliError::Transaction {
-            code: ErrorCode::SigningFailed,
-            message: format!("Failed to send transaction: {e}"),
-            tx_hash: None,
-            suggestion: None,
-        })?;
-
-    let sig_str = signature.to_string();
-    on_status(&format!("Transaction sent: {sig_str}"));
-
-    // Step 8: Confirm. Mirror the EVM executor's 120s outer timeout — the
-    // Solana RPC's confirm helper has no built-in deadline and can hang
-    // forever on a stalled endpoint.
+    // The fee payer's signature identifies the signed transaction even if
+    // the RPC accepted it but the response was lost. Never rebuild it here.
+    let signature = tx.signatures[0];
+    match rpc.send_transaction(tx).await {
+        Ok(_) => on_status(&format!("Transaction sent: {signature}")),
+        Err(err) if submission_uncertain(err.kind()) => {
+            on_status(&format!("Submission uncertain. Checking {signature}"));
+        }
+        Err(err) => {
+            return Err(CliError::Transaction {
+                code: ErrorCode::SigningFailed,
+                message: format!("Failed to send transaction: {err}"),
+                tx_hash: None,
+                suggestion: None,
+            })
+        }
+    }
     on_status("Waiting for confirmation...");
-    let confirm = tokio::time::timeout(
-        Duration::from_secs(120),
-        rpc.confirm_transaction_with_commitment(&signature, CommitmentConfig::confirmed()),
-    )
-    .await;
+    confirm_swap(rpc, signature, last_valid_height).await
+}
 
-    match confirm {
-        Ok(Ok(_)) => Ok(SolanaSwapResult::Success { signature: sig_str }),
-        Ok(Err(e)) => Err(CliError::Transaction {
-            code: ErrorCode::TransactionTimeout,
-            message: format!("Transaction not confirmed: {e}"),
-            tx_hash: Some(sig_str.clone()),
-            suggestion: Some(
-                "Transaction was sent. Check the signature on Solscan to verify.".into(),
-            ),
-        }),
-        Err(_) => Err(CliError::Transaction {
-            code: ErrorCode::TransactionTimeout,
-            message: "Transaction sent but confirmation timed out after 120s".into(),
-            tx_hash: Some(sig_str.clone()),
-            suggestion: Some(
-                "Your transaction IS on Solana but unconfirmed. Check Solscan to verify.".into(),
-            ),
-        }),
+fn submission_uncertain(error: &ClientErrorKind) -> bool {
+    match error {
+        // The SDK reports a mismatched response signature as RpcRequestError.
+        ClientErrorKind::Io(_)
+        | ClientErrorKind::SerdeJson(_)
+        | ClientErrorKind::RpcError(RpcError::ParseError(_) | RpcError::RpcRequestError(_)) => true,
+        ClientErrorKind::Reqwest(err) => {
+            err.is_timeout()
+                || err.is_body()
+                || err.is_decode()
+                || (err.is_request() && !err.is_connect())
+                || err.status().is_some_and(|status| status.is_server_error())
+        }
+        _ => false,
     }
 }
 
+async fn confirm_swap(
+    rpc: &RpcClient,
+    signature: Signature,
+    last_valid_height: u64,
+) -> Result<SolanaSwapResult, CliError> {
+    let unresolved = |reason: &str| CliError::Transaction {
+        code: ErrorCode::TransactionTimeout,
+        message: format!("Could not confirm Solana transaction {signature}: {reason}"),
+        tx_hash: Some(signature.to_string()),
+        suggestion: Some("Check the signature on Solscan before submitting another swap.".into()),
+    };
+    let commitment = CommitmentConfig::confirmed();
+    let poll = async {
+        let mut expired = false;
+        loop {
+            // The boolean confirmation helper conflates pending and failed transactions.
+            let response = if expired {
+                rpc.get_signature_statuses_with_history(&[signature]).await
+            } else {
+                rpc.get_signature_statuses(&[signature]).await
+            };
+            let status = match response {
+                Ok(response) => response.value.into_iter().next().flatten(),
+                Err(err) => {
+                    tracing::debug!("Solana signature lookup failed: {err}");
+                    None
+                }
+            };
+            if let Some(status) = status.filter(|s| s.satisfies_commitment(commitment)) {
+                if let Some(err) = status.err.or_else(|| status.status.err()) {
+                    return Err(CliError::Transaction {
+                        code: ErrorCode::TransactionReverted,
+                        message: format!("Solana transaction {signature} failed: {err}"),
+                        tx_hash: Some(signature.to_string()),
+                        suggestion: None,
+                    });
+                }
+                return Ok(SolanaSwapResult::Success {
+                    signature: signature.to_string(),
+                });
+            }
+            // A transaction may have landed before expiry. Check history once.
+            if expired {
+                return Err(unresolved("blockhash expired without a confirmed result"));
+            }
+            if rpc
+                .get_block_height_with_commitment(commitment)
+                .await
+                .is_ok_and(|height| height > last_valid_height)
+            {
+                expired = true;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    // Include stalled RPC reads and sleeps in the same budget.
+    tokio::time::timeout(Duration::from_secs(120), poll)
+        .await
+        .unwrap_or_else(|_| Err(unresolved("timed out after 120s")))
+}
+
+#[derive(Debug)]
 pub enum SolanaSwapResult {
     Success { signature: String },
     DryRun,
@@ -361,5 +430,127 @@ mod sign_tests {
 
         let err = sign_preserialized_transaction(&b64, &[&payer]).unwrap_err();
         assert!(err.to_string().contains(&extra.pubkey().to_string()));
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use serde_json::json;
+    use solana_client::rpc_request::RpcRequest;
+
+    #[tokio::test]
+    async fn confirmed_instruction_error_is_a_revert() {
+        let rpc = RpcClient::new_mock("instruction_error".into());
+        let signature = Signature::new_unique();
+        let error = confirm_swap(&rpc, signature, 1234).await.unwrap_err();
+        assert_eq!(error.exit_code(), 11);
+        assert!(error.to_string().contains(&signature.to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_confirmation_after_missing_and_processed_status() {
+        let mocks = [
+            (
+                RpcRequest::GetSignatureStatuses,
+                json!({"context":{"slot":1}, "value":[null]}),
+            ),
+            (
+                RpcRequest::GetSignatureStatuses,
+                json!({
+                    "context":{"slot":2},
+                    "value":[{
+                        "slot":2, "confirmations":0, "confirmationStatus":"processed",
+                        "err":"AccountInUse", "status":{"Err":"AccountInUse"}
+                    }]
+                }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // The SDK returns a finalised success after the scripted observations.
+        let rpc = RpcClient::new_mock_with_mocks_map("succeeds", mocks);
+        let signature = Signature::new_unique();
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            confirm_swap(&rpc, signature, 1234).await.unwrap(),
+            SolanaSwapResult::Success { signature: actual } if actual == signature.to_string()
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_blockhash_without_a_receipt_stays_unresolved() {
+        let mocks = [(RpcRequest::GetBlockHeight, json!(101))]
+            .into_iter()
+            .collect();
+        let rpc = RpcClient::new_mock_with_mocks_map("sig_not_found", mocks);
+        let signature = Signature::new_unique();
+        let error = confirm_swap(&rpc, signature, 100).await.unwrap_err();
+        assert_eq!(error.exit_code(), 12);
+        assert!(error.to_string().contains("expired"));
+        assert!(error.to_string().contains(&signature.to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_checks_history_for_an_already_confirmed_swap() {
+        let mocks = [
+            (
+                RpcRequest::GetSignatureStatuses,
+                json!({"context":{"slot":1}, "value":[null]}),
+            ),
+            (RpcRequest::GetBlockHeight, json!(101)),
+            (
+                RpcRequest::GetSignatureStatuses,
+                json!({
+                    "context":{"slot":2},
+                    "value":[{
+                        "slot":1, "confirmations":1, "confirmationStatus":"confirmed",
+                        "err":null, "status":{"Ok":null}
+                    }]
+                }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let rpc = RpcClient::new_mock_with_mocks_map("sig_not_found", mocks);
+        let signature = Signature::new_unique();
+        assert!(matches!(
+            confirm_swap(&rpc, signature, 100).await.unwrap(),
+            SolanaSwapResult::Success { signature: actual } if actual == signature.to_string()
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_status_or_unavailable_rpc_times_out_with_signature() {
+        for scenario in ["sig_not_found", "fails"] {
+            let rpc = RpcClient::new_mock(scenario.into());
+            let signature = Signature::new_unique();
+            let start = tokio::time::Instant::now();
+            // The mock height is 1234, the last height at which the hash is valid.
+            let error = confirm_swap(&rpc, signature, 1234).await.unwrap_err();
+            assert_eq!(error.exit_code(), 12);
+            assert!(error.to_string().contains(&signature.to_string()));
+            assert_eq!(start.elapsed(), Duration::from_secs(120));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_mismatched_submit_response_checks_the_local_signature() {
+        let signature = Signature::new_unique();
+        let tx = VersionedTransaction {
+            signatures: vec![signature],
+            ..Default::default()
+        };
+        for response in [json!(null), json!(Signature::new_unique().to_string())] {
+            let mocks = [(RpcRequest::SendTransaction, response)]
+                .into_iter()
+                .collect();
+            let rpc = RpcClient::new_mock_with_mocks_map("succeeds", mocks);
+            assert!(matches!(
+                submit_swap(&rpc, &tx, 1234, &|_| {}).await.unwrap(),
+                SolanaSwapResult::Success { signature: actual } if actual == signature.to_string()
+            ));
+        }
     }
 }

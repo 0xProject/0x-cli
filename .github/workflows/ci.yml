@@ -34,12 +34,26 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v6
+      - name: Check out the v0.1.3 compatibility baseline
+        uses: actions/checkout@v6
+        with:
+          ref: 3a340e20d52344291d36d667e71137af48a3a05b
+          path: .baseline
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
+          workspaces: |
+            .
+            .baseline
       - name: Test
         run: cargo test --locked
+      - name: Compare CLI behaviour with v0.1.3
+        run: |
+          cargo build --locked --bin 0x
+          cargo build --locked --bin 0x --manifest-path .baseline/Cargo.toml
+          python3 tests/compatibility.py .baseline/target/debug/0x target/debug/0x
 
   lint:
     runs-on: ubuntu-latest

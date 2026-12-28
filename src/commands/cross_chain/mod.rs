@@ -406,22 +406,16 @@ pub async fn run(
     // Step 6: Poll bridge status
     let spinner = output.spinner_guard("Tracking bridge status...");
     let origin_chain_id = origin.api_chain_id();
-    let final_status = crate::api::poll::poll_until_terminal(
-        // 60-minute total budget — long-tail bridges (cross-VM or
-        // congested L1 finality windows) can take 15-40 minutes; 10
-        // minutes was way too aggressive.
-        crate::api::poll::PollConfig::new(5, 3600, ErrorCode::BridgeTimeout),
+    let final_status = crate::api::poll::Submitted::Bridge {
+        tx_hash: &origin_tx_hash,
+        chain: origin.name,
+    }
+    .poll(
         |elapsed, status: &crate::api::cross_chain::CrossChainStatusResponse| {
             spinner.set_message(format!("Status: {} ({}s)", status.status, elapsed));
         },
         || client.get_cross_chain_status(&origin_chain_id, &origin_tx_hash),
         |s| s.is_terminal(),
-        || {
-            format!(
-                "Bridge not complete after 60 min. Track with: 0x status {origin_tx_hash} --type cross-chain --chain {} --poll",
-                args.from
-            )
-        },
     )
     .await?;
 

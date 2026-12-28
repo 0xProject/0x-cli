@@ -182,24 +182,16 @@ impl EvmExecutor {
                 }
             }
             Ok(Err(e)) => {
-                return Err(CliError::Transaction {
-                    code: ErrorCode::TransactionTimeout,
-                    message: format!("Approval receipt error: {e}"),
-                    tx_hash: Some(approval_hash),
-                    suggestion: Some(
-                        "Transaction was sent. Check your block explorer to verify.".into(),
-                    ),
-                });
+                return Err(receipt_unknown(
+                    approval_hash,
+                    format!("Approval receipt error: {e}"),
+                ))
             }
             Err(_) => {
-                return Err(CliError::Transaction {
-                    code: ErrorCode::TransactionTimeout,
-                    message: "Approval sent but confirmation timed out after 120s".into(),
-                    tx_hash: Some(approval_hash),
-                    suggestion: Some(
-                        "Transaction IS on-chain. Check your block explorer to verify.".into(),
-                    ),
-                });
+                return Err(receipt_unknown(
+                    approval_hash,
+                    "Approval sent but confirmation timed out after 120s".into(),
+                ))
             }
         }
 
@@ -379,20 +371,16 @@ impl EvmExecutor {
         let receipt = match receipt {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                return Err(CliError::Transaction {
-                    code: ErrorCode::TransactionTimeout,
-                    message: format!("Transaction sent but receipt failed: {e}"),
-                    tx_hash: Some(tx_hash),
-                    suggestion: Some("Your transaction was sent to the network. Check the block explorer to verify its status.".into()),
-                });
+                return Err(receipt_unknown(
+                    tx_hash,
+                    format!("Transaction sent but receipt failed: {e}"),
+                ))
             }
             Err(_) => {
-                return Err(CliError::Transaction {
-                    code: ErrorCode::TransactionTimeout,
-                    message: "Transaction sent but confirmation timed out after 120s".into(),
-                    tx_hash: Some(tx_hash),
-                    suggestion: Some("Your transaction IS on-chain but unconfirmed. Check the block explorer to verify.".into()),
-                });
+                return Err(receipt_unknown(
+                    tx_hash,
+                    "Transaction sent but confirmation timed out after 120s".into(),
+                ))
             }
         };
 
@@ -430,6 +418,17 @@ impl EvmExecutor {
             block_number: receipt.block_number,
             settled_buy_amount,
         }))
+    }
+}
+
+fn receipt_unknown(tx_hash: String, message: String) -> CliError {
+    CliError::Transaction {
+        code: ErrorCode::TransactionTimeout,
+        message,
+        suggestion: Some(format!(
+            "Do not resubmit. Check {tx_hash} on the block explorer."
+        )),
+        tx_hash: Some(tx_hash),
     }
 }
 

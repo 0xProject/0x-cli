@@ -109,6 +109,7 @@ async-trait = "0.1"
 reqwest_payments = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls", "query"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"

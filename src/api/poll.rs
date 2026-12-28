@@ -1,7 +1,5 @@
-//! Generic "poll until terminal" helper. Backs the cross-chain bridge tracker,
-//! the gasless trade-status loop, and the `0x status --poll` command. Keeps
-//! all three on the same timing semantics so users / agents see consistent
-//! polling behaviour and consistent timeout errors.
+//! A standalone status lookup can return a retryable error. After submission
+//! only the lookup may be retried, and the caller must retain the identifier.
 
 use crate::error::{CliError, ErrorCode};
 use std::future::Future;
@@ -61,5 +59,166 @@ where
         }
         tokio::time::sleep(cfg.interval).await;
         elapsed += cfg.interval;
+    }
+}
+
+/// Keep the lookup key with the submitted operation, including on errors.
+pub(crate) enum Submitted<'a> {
+    Bridge { tx_hash: &'a str, chain: &'a str },
+    Gasless { trade_hash: &'a str, chain_id: u64 },
+}
+
+impl Submitted<'_> {
+    /// Retry only the status GET. Bound requests, HTTP retries and sleeps
+    /// together, even if the status service stalls.
+    pub(crate) async fn poll<T, F, Fut>(
+        self,
+        on_status: impl Fn(u64, &T),
+        mut fetch: F,
+        is_terminal: impl Fn(&T) -> bool,
+    ) -> Result<T, CliError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, CliError>>,
+    {
+        let budget = match self {
+            Self::Bridge { .. } => Duration::from_secs(3600),
+            Self::Gasless { .. } => Duration::from_secs(600),
+        };
+        let start = tokio::time::Instant::now();
+        let poll = async {
+            loop {
+                match fetch().await {
+                    Ok(status) => {
+                        on_status(start.elapsed().as_secs(), &status);
+                        if is_terminal(&status) {
+                            return Ok(status);
+                        }
+                    }
+                    Err(err) if err.code().retryable() => {}
+                    Err(err) => return Err(err.code()),
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        let reason = match tokio::time::timeout(budget, poll).await {
+            Ok(Ok(status)) => return Ok(status),
+            Ok(Err(code)) => format!("status lookup failed ({code})"),
+            Err(_) => format!("status still unknown after {}s", budget.as_secs()),
+        };
+        Err(match self {
+            Self::Bridge { tx_hash, chain } => CliError::Transaction {
+                code: ErrorCode::BridgeTimeout,
+                message: format!("Origin transaction {tx_hash} submitted. Bridge {reason}."),
+                tx_hash: Some(tx_hash.into()),
+                suggestion: Some(format!(
+                    "Do not resubmit. Track with 0x status {tx_hash} --type cross-chain --chain {chain} --poll"
+                )),
+            },
+            Self::Gasless { trade_hash, chain_id } => CliError::Api {
+                code: ErrorCode::TransactionTimeout,
+                message: format!("Gasless trade {trade_hash} submitted. Trade {reason}."),
+                status: None,
+                details: Some(serde_json::json!({ "trade_hash": trade_hash })),
+                suggestion: Some(format!(
+                    "Do not resubmit. Track with 0x status {trade_hash} --type gasless --chain {chain_id} --poll"
+                )),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorDetail;
+
+    fn unavailable() -> CliError {
+        CliError::Api {
+            code: ErrorCode::InternalServerError,
+            message: "Status unavailable".into(),
+            status: Some(503),
+            details: None,
+            suggestion: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submitted_bridge_keeps_polling_after_a_transient_status_error() {
+        let mut reads = [Err(unavailable()), Ok(false), Ok(true)].into_iter();
+        let result = Submitted::Bridge {
+            tx_hash: "0xabc",
+            chain: "base",
+        }
+        .poll(
+            |_, _| {},
+            || std::future::ready(reads.next().unwrap()),
+            |done| *done,
+        )
+        .await;
+        assert!(result.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_deadline_includes_unavailable_and_stalled_reads() {
+        let start = tokio::time::Instant::now();
+        let mut reads = 0;
+        let error = Submitted::Bridge {
+            tx_hash: "0xabc",
+            chain: "base",
+        }
+        .poll(
+            |_, _| {},
+            || {
+                reads += 1;
+                let first = reads == 1;
+                async move {
+                    if first {
+                        return Err(unavailable());
+                    }
+                    std::future::pending::<Result<(), CliError>>().await
+                }
+            },
+            |_| false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(start.elapsed(), Duration::from_secs(3600));
+        assert_eq!(error.exit_code(), 12);
+        let detail = ErrorDetail::from(&error);
+        assert!(!detail.retryable);
+        assert_eq!(detail.code, ErrorCode::BridgeTimeout);
+        assert_eq!(detail.details.unwrap()["tx_hash"], "0xabc");
+        assert!(detail
+            .suggestion
+            .unwrap()
+            .contains("0x status 0xabc --type cross-chain --chain base --poll"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_lookup_error_stops_without_inviting_a_second_trade() {
+        let start = tokio::time::Instant::now();
+        let error = Submitted::Gasless {
+            trade_hash: "0xdef",
+            chain_id: 8453,
+        }
+        .poll(
+            |_, _: &()| {},
+            || std::future::ready(Err(CliError::api_key_missing())),
+            |_| false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(error.exit_code(), 12);
+        let detail = ErrorDetail::from(&error);
+        assert!(!detail.retryable);
+        assert_eq!(detail.code, ErrorCode::TransactionTimeout);
+        assert_eq!(detail.details.unwrap()["trade_hash"], "0xdef");
+        assert!(detail
+            .suggestion
+            .unwrap()
+            .contains("0x status 0xdef --type gasless --chain 8453 --poll"));
     }
 }

@@ -379,12 +379,26 @@ pub struct ErrorDetail {
 impl From<&CliError> for ErrorDetail {
     fn from(err: &CliError) -> Self {
         let code = err.code();
+        // A receipt lookup can be retried, but repeating the command would send again.
+        let (retryable, details) = match err {
+            CliError::Transaction {
+                tx_hash: Some(hash),
+                ..
+            } => (false, Some(serde_json::json!({ "tx_hash": hash }))),
+            // Gasless submission returns a trade hash, not an on-chain transaction.
+            CliError::Api {
+                code: ErrorCode::TransactionTimeout,
+                details,
+                ..
+            } => (false, details.clone()),
+            _ => (code.retryable(), err.details().cloned()),
+        };
         Self {
             code,
             message: err.to_string(),
             category: code.category().to_string(),
-            retryable: code.retryable(),
-            details: err.details().cloned(),
+            retryable,
+            details,
             suggestion: err.suggestion().map(|s| s.to_string()),
         }
     }
@@ -435,6 +449,36 @@ pub(crate) const ALL_ERROR_CODES: &[ErrorCode] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submitted_transaction_keeps_its_hash_and_cannot_be_retried() {
+        for code in [
+            ErrorCode::TransactionTimeout,
+            ErrorCode::TransactionReverted,
+        ] {
+            let err = CliError::Transaction {
+                code,
+                message: "Receipt check".into(),
+                tx_hash: Some("0xabc".into()),
+                suggestion: None,
+            };
+            let json = serde_json::to_value(ErrorDetail::from(&err)).unwrap();
+            assert_eq!(json["details"]["tx_hash"], "0xabc");
+            assert_eq!(json["retryable"], false);
+            assert_eq!(json["code"], code.as_str());
+        }
+    }
+
+    #[test]
+    fn standalone_status_timeout_can_still_be_retried() {
+        let err = CliError::Timeout {
+            code: ErrorCode::TransactionTimeout,
+            message: "Status polling timed out".into(),
+        };
+        let detail = ErrorDetail::from(&err);
+        assert!(detail.retryable);
+        assert!(detail.details.is_none());
+    }
 
     /// Pin every variant's wire name. If a new variant is added without
     /// updating `ErrorCode::as_str`, serde would still serialize it (via

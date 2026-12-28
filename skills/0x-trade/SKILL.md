@@ -12,7 +12,7 @@ A single Rust binary, `0x`, that wraps the 0x APIs: indicative prices, on-chain 
 
 1. **Always pass `--yes -o json-envelope`** on anything that executes (`swap`, `cross-chain`). Auto-detection picks JSON for non-TTY stdout, but don't rely on it inside a tool harness.
 2. **Amounts are base units** — the token's smallest unit, no decimals applied. A 6-decimal token: `1000000` = 1.0; an 18-decimal token: `1000000000000000000` = 1.0; a 9-decimal token (Solana): `1000000000` = 1.0. The envelope's `data.*.formatted` carries the human-readable form.
-3. **Match on `exit_code` first** (stable), then `error.code` (also stable). `error.retryable` says whether a retry can help; `error.suggestion` says what to do instead.
+3. **Check `exit_code`, `error.code` and `error.retryable` together.** If a trade may have been submitted, check its status before taking any further action. Never resubmit based on an exit code alone.
 4. **Dry-run material amounts first.** `--dry-run` is a global flag — simulates everything, signs/submits nothing, exits 30.
 
 ## Setup check
@@ -94,12 +94,12 @@ On error, `status` is `"error"` and a structured `error` object replaces `data`:
 | 1 | General error | Inspect `error.code` and `error.message`. |
 | 2 | Input error (malformed args, unsupported chain, EVM-only flag on Solana) | Fix the command; don't retry as-is. |
 | 3 | Config error (missing/invalid config or wallet) | Guide the user through setup — `references/config.md`. |
-| 4 | Network error (rate limit, timeout, 5xx) | Retry with backoff. |
+| 4 | Network error (rate limit, timeout, 5xx) | Retry reads with backoff. Only repeat a trade if you know it was never submitted. |
 | 5 | Auth error (API key missing/rejected, plan lacks the endpoint) | Ask the user to check the key. |
 | 6 | Validation failed (no liquidity, insufficient sell-token balance, token not supported) | Fix the parameters or fund the wallet; don't retry as-is. |
 | 10 | Simulation failed | May be transient (RPC hiccup) or real (revert path). Check `error.message` and balances; one retry is reasonable, never loop. |
 | 11 | Transaction reverted on-chain | Don't retry as-is; explain to the user. |
-| 12 | Pending / timed out — tx may still land | Poll with `0x status` (see references). |
+| 12 | Outcome unknown | Do not resubmit. Check `error.details.tx_hash` on the block explorer. For bridges and Gasless trades follow the `0x status` suggestion. |
 | 20 | User declined the confirmation prompt | Stop; don't re-run. |
 | 40 | Agent-payment challenge invalid (`--pay`) — no payable scheme offered | Nothing spent; report it. |
 | 41 | Payment exceeded `--max-payment` — refused before signing | **Nothing spent.** Only raise the cap if the amount is expected. |

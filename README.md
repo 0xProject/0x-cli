@@ -429,8 +429,13 @@ After submission, an unresolved `swap` or `cross-chain` exits 12 with `retryable
 Use `error.details.tx_hash` to check the transaction on its block explorer. For a bridge
 or Gasless trade, follow the `0x status` command in `error.suggestion`. Gasless uses
 `error.details.trade_hash` for lookups and also returns `error.details.tx_hash` once
-the mined hash is known. Use the same profile for recovery. A standalone `status`
-lookup is safe to repeat.
+the mined hash is known. The suggested command includes the profile used for
+submission, even if it came from `active_profile`. A standalone `status` lookup
+is safe to repeat.
+
+Cancelling during EVM swap preparation, including nonce or gas lookup, exits 20
+without sending the swap. If a token approval already confirmed, the CLI reports
+it separately in `error.details.approval_tx_hash`.
 
 If you press Ctrl-C or send SIGTERM on Unix while waiting for an EVM approval or
 swap receipt, Solana confirmation, bridge status or Gasless status, the CLI returns

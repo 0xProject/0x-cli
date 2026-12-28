@@ -88,6 +88,34 @@ impl EvmExecutor {
         dry_run: bool,
         on_status: &dyn Fn(&str),
     ) -> Result<bool, CliError> {
+        Self::approve_if_needed(
+            rpc_url,
+            chain_id,
+            signer,
+            sell_token,
+            spender,
+            sell_amount,
+            approval_strategy,
+            dry_run,
+            on_status,
+        )
+        .await
+        .map(|hash| hash.is_some())
+    }
+
+    /// Keep a confirmed approval distinct from the subsequent swap.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn approve_if_needed(
+        rpc_url: &str,
+        chain_id: u64,
+        signer: PrivateKeySigner,
+        sell_token: &str,
+        spender: &str,
+        sell_amount: &str,
+        approval_strategy: ApprovalStrategy,
+        dry_run: bool,
+        on_status: &dyn Fn(&str),
+    ) -> Result<Option<String>, CliError> {
         let address = signer.address();
 
         let provider = ProviderBuilder::new()
@@ -141,12 +169,12 @@ impl EvmExecutor {
         })?;
 
         if current_allowance >= sell_amount_u256 {
-            return Ok(false);
+            return Ok(None);
         }
 
         if dry_run {
             on_status("Approval needed (skipped in dry-run)");
-            return Ok(false);
+            return Ok(None);
         }
 
         let approve_amount = match approval_strategy {
@@ -203,7 +231,7 @@ impl EvmExecutor {
         }
 
         on_status("Approval confirmed");
-        Ok(true)
+        Ok(Some(approval_hash))
     }
 
     /// Check allowance, optionally approve, simulate, and send a swap transaction.
@@ -235,8 +263,8 @@ impl EvmExecutor {
         on_status: &dyn Fn(&str),
     ) -> Result<SwapResult, CliError> {
         // Step 1: Ensure allowance if a spender is provided.
-        if let Some(spender_addr_str) = spender {
-            Self::ensure_allowance(
+        let approval_hash = if let Some(spender_addr_str) = spender {
+            Self::approve_if_needed(
                 rpc_url,
                 chain_id,
                 signer.clone(),
@@ -247,139 +275,35 @@ impl EvmExecutor {
                 dry_run,
                 on_status,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
 
+        // Preparation includes Alloy's nonce and gas RPCs. Keep it cancellable
+        // until we have a signed envelope ready for a single broadcast.
         let address = signer.address();
-
-        // Tokio keeps signal handlers installed after an approval. Keep listening
-        // through preflight so cancellation can still prevent the swap.
         let interrupt = interrupted();
         tokio::pin!(interrupt);
-        let provider = tokio::select! {
+        let prepared = tokio::select! {
             biased;
-            () = &mut interrupt => return Err(CliError::UserCancelled),
-            result = ProviderBuilder::new().wallet(signer).connect(rpc_url) => result,
-        }
-        .map_err(|e| CliError::Api {
-            code: ErrorCode::RpcError,
-            message: format!("Failed to connect to RPC: {e}"),
-            status: None,
-            details: None,
-            suggestion: Some(format!("Check the RPC URL: {rpc_url}")),
-        })?;
-
-        tokio::select! {
-            biased;
-            () = &mut interrupt => return Err(CliError::UserCancelled),
-            result = Self::verify_chain_id(&provider, chain_id, rpc_url) => result?,
-        }
-
-        // Step 2: Build the swap transaction
-        let to_addr = Address::from_str(to).map_err(|e| CliError::Api {
-            code: ErrorCode::InputInvalid,
-            message: format!("Invalid 'to' address: {e}"),
-            status: None,
-            details: None,
-            suggestion: None,
-        })?;
-
-        let value_u256 = if value.is_empty() || value == "0" {
-            U256::ZERO
-        } else {
-            U256::from_str(value).map_err(|e| CliError::Api {
-                code: ErrorCode::InputInvalid,
-                message: format!("Invalid transaction value '{value}': {e}"),
-                status: None,
-                details: None,
-                suggestion: None,
-            })?
+            () = &mut interrupt => Err(CliError::UserCancelled),
+            result = Self::prepare_swap(
+                rpc_url, chain_id, signer, to, data, value, gas, gas_price, dry_run, on_status,
+            ) => result,
         };
-        let data_bytes = Bytes::from(
-            hex::decode(data.strip_prefix("0x").unwrap_or(data)).map_err(|e| CliError::Api {
-                code: ErrorCode::InputInvalid,
-                message: format!("Invalid transaction data: {e}"),
-                status: None,
-                details: None,
-                suggestion: None,
-            })?,
-        );
+        let (provider, envelope) = match prepared {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return Ok(SwapResult::DryRun),
+            Err(err) => return Err(err.with_approval(approval_hash)),
+        };
 
-        let mut tx = TransactionRequest::default()
-            .to(to_addr)
-            .input(data_bytes.into())
-            .value(value_u256)
-            .from(address)
-            .with_chain_id(chain_id);
-
-        if let Some(gas_str) = gas {
-            match gas_str.parse::<u64>() {
-                Ok(gas_val) => tx = tx.gas_limit(gas_val),
-                Err(_) => tracing::warn!(
-                    gas = %gas_str,
-                    "0x API returned unparseable `gas`; submitting without an explicit limit"
-                ),
-            }
-        }
-        if let Some(gp_str) = gas_price {
-            match gp_str.parse::<u128>() {
-                Ok(gp_val) => tx = tx.gas_price(gp_val),
-                Err(_) => tracing::warn!(
-                    gas_price = %gp_str,
-                    "0x API returned unparseable `gas_price`; submitting without an explicit price"
-                ),
-            }
-        }
-
-        // Step 3: Simulate. Idempotent (eth_call) — retry on transient RPC
-        // failures. A real revert and a transport hiccup both come back as
-        // `Err` here, indistinguishably; classify_call_error inspects the
-        // Display string to tell them apart so a 429 from the public RPC
-        // doesn't masquerade as "the transaction would revert".
-        on_status("Simulating transaction...");
-        let simulation = with_retry(DEFAULT_RPC_RETRIES, || async {
-            provider.call(tx.clone()).await
-        });
-        tokio::select! {
-            biased;
-            () = &mut interrupt => return Err(CliError::UserCancelled),
-            result = simulation => result,
-        }
-        .map_err(|e| {
-            let code = classify_call_error(&e);
-            let (message, suggestion) = if code == ErrorCode::SimulationFailed {
-                (
-                    format!("Transaction simulation failed: {e}"),
-                    Some(
-                        "Simulation failures can be transient (RPC hiccup, stale gas estimate) or real (balance, slippage, reverting route). Check token balance and parameters; one retry is reasonable, but don't retry in a loop."
-                            .into(),
-                    ),
-                )
-            } else {
-                // RPC-layer failure — leave suggestion empty; the
-                // `enrich_rpc_error` helper at the command layer will append
-                // a "configure a private RPC" hint when the URL came from
-                // the built-in public default.
-                (format!("RPC error during simulation: {e}"), None)
-            };
-            CliError::Transaction { code, message, tx_hash: None, suggestion }
-        })?;
-
-        if dry_run {
-            return Ok(SwapResult::DryRun);
-        }
-
-        // Let the send finish so a signal during broadcast cannot discard its hash.
+        // Once the send starts, wait for the hash even if the user interrupts.
         on_status("Sending swap transaction...");
         let pending = provider
-            .send_transaction(tx)
+            .send_tx_envelope(envelope)
             .await
-            .map_err(|e| CliError::Transaction {
-                code: ErrorCode::SigningFailed,
-                message: format!("Failed to send transaction: {e}"),
-                tx_hash: None,
-                suggestion: None,
-            })?;
+            .map_err(|err| send_error(err).with_approval(approval_hash))?;
 
         let tx_hash = format!("{:?}", pending.tx_hash());
         on_status(&format!("Transaction sent: {tx_hash}"));
@@ -444,6 +368,140 @@ impl EvmExecutor {
             block_number: receipt.block_number,
             settled_buy_amount,
         }))
+    }
+
+    /// A dry run ends after simulation, before signing.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_swap(
+        rpc_url: &str,
+        chain_id: u64,
+        signer: PrivateKeySigner,
+        to: &str,
+        data: &str,
+        value: &str,
+        gas: Option<&str>,
+        gas_price: Option<&str>,
+        dry_run: bool,
+        on_status: &dyn Fn(&str),
+    ) -> Result<Option<(impl Provider, alloy::consensus::TxEnvelope)>, CliError> {
+        let address = signer.address();
+        let provider = ProviderBuilder::new()
+            .wallet(signer)
+            .connect(rpc_url)
+            .await
+            .map_err(|e| CliError::Api {
+                code: ErrorCode::RpcError,
+                message: format!("Failed to connect to RPC: {e}"),
+                status: None,
+                details: None,
+                suggestion: Some(format!("Check the RPC URL: {rpc_url}")),
+            })?;
+        Self::verify_chain_id(&provider, chain_id, rpc_url).await?;
+
+        // Step 2: Build the swap transaction
+        let to_addr = Address::from_str(to).map_err(|e| CliError::Api {
+            code: ErrorCode::InputInvalid,
+            message: format!("Invalid 'to' address: {e}"),
+            status: None,
+            details: None,
+            suggestion: None,
+        })?;
+
+        let value_u256 = if value.is_empty() || value == "0" {
+            U256::ZERO
+        } else {
+            U256::from_str(value).map_err(|e| CliError::Api {
+                code: ErrorCode::InputInvalid,
+                message: format!("Invalid transaction value '{value}': {e}"),
+                status: None,
+                details: None,
+                suggestion: None,
+            })?
+        };
+        let data_bytes = Bytes::from(
+            hex::decode(data.strip_prefix("0x").unwrap_or(data)).map_err(|e| CliError::Api {
+                code: ErrorCode::InputInvalid,
+                message: format!("Invalid transaction data: {e}"),
+                status: None,
+                details: None,
+                suggestion: None,
+            })?,
+        );
+
+        let mut tx = TransactionRequest::default()
+            .to(to_addr)
+            .input(data_bytes.into())
+            .value(value_u256)
+            .from(address)
+            .with_chain_id(chain_id);
+
+        if let Some(gas_str) = gas {
+            match gas_str.parse::<u64>() {
+                Ok(gas_val) => tx = tx.gas_limit(gas_val),
+                Err(_) => tracing::warn!(
+                    gas = %gas_str,
+                    "0x API returned unparseable `gas`; submitting without an explicit limit"
+                ),
+            }
+        }
+        if let Some(gp_str) = gas_price {
+            match gp_str.parse::<u128>() {
+                Ok(gp_val) => tx = tx.gas_price(gp_val),
+                Err(_) => tracing::warn!(
+                    gas_price = %gp_str,
+                    "0x API returned unparseable `gas_price`; submitting without an explicit price"
+                ),
+            }
+        }
+
+        // Step 3: Simulate. Idempotent (eth_call) — retry on transient RPC
+        // failures. A real revert and a transport hiccup both come back as
+        // `Err` here, indistinguishably; classify_call_error inspects the
+        // Display string to tell them apart so a 429 from the public RPC
+        // doesn't masquerade as "the transaction would revert".
+        on_status("Simulating transaction...");
+        with_retry(DEFAULT_RPC_RETRIES, || async {
+            provider.call(tx.clone()).await
+        })
+        .await
+        .map_err(|e| {
+            let code = classify_call_error(&e);
+            let (message, suggestion) = if code == ErrorCode::SimulationFailed {
+                (
+                    format!("Transaction simulation failed: {e}"),
+                    Some(
+                        "Simulation failures can be transient (RPC hiccup, stale gas estimate) or real (balance, slippage, reverting route). Check token balance and parameters; one retry is reasonable, but don't retry in a loop."
+                            .into(),
+                    ),
+                )
+            } else {
+                // RPC-layer failure — leave suggestion empty; the
+                // `enrich_rpc_error` helper at the command layer will append
+                // a "configure a private RPC" hint when the URL came from
+                // the built-in public default.
+                (format!("RPC error during simulation: {e}"), None)
+            };
+            CliError::Transaction { code, message, tx_hash: None, suggestion }
+        })?;
+
+        if dry_run {
+            return Ok(None);
+        }
+
+        let signed = provider.fill(tx).await.map_err(send_error)?;
+        let envelope = signed
+            .try_into_envelope()
+            .map_err(|_| send_error("missing signed transaction"))?;
+        Ok(Some((provider, envelope)))
+    }
+}
+
+fn send_error(err: impl std::fmt::Display) -> CliError {
+    CliError::Transaction {
+        code: ErrorCode::SigningFailed,
+        message: format!("Failed to send transaction: {err}"),
+        tx_hash: None,
+        suggestion: None,
     }
 }
 

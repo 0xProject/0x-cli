@@ -259,6 +259,7 @@ fn map_send_error(e: &reqwest_middleware::Error) -> CliError {
 pub struct ApiClient {
     client: ClientWithMiddleware,
     base_url: String,
+    pub(crate) profile: Option<String>,
     /// The configured client-wide timeout, kept so streaming requests can
     /// compute their per-request override (`max(timeout, stream floor)`).
     timeout_secs: u64,
@@ -300,6 +301,7 @@ impl ApiClient {
         Ok(Self {
             client,
             base_url: BASE_URL.to_string(),
+            profile: None,
             timeout_secs,
         })
     }
@@ -569,7 +571,9 @@ pub fn client_for(
     if let Some(name) = &env.profile {
         output.info(&format!("Profile '{name}' → {}", env.base_url));
     }
-    Ok(ApiClient::new(env.api_key, global.timeout)?.with_base_url(env.base_url))
+    let mut client = ApiClient::new(env.api_key, global.timeout)?.with_base_url(env.base_url);
+    client.profile = env.profile;
+    Ok(client)
 }
 
 #[cfg(test)]

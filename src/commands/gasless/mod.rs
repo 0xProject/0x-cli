@@ -204,7 +204,6 @@ pub async fn run_gasless(
         &client,
         &submit_resp.trade_hash,
         chain_id,
-        global.profile.as_deref(),
         spinner.progress_bar(),
     )
     .await?;
@@ -252,7 +251,6 @@ async fn poll_gasless_status(
     client: &ApiClient,
     trade_hash: &str,
     chain_id: u64,
-    profile: Option<&str>,
     spinner: Option<&indicatif::ProgressBar>,
 ) -> Result<crate::api::gasless::GaslessStatusResponse, CliError> {
     let mut mined_hash = None;
@@ -261,7 +259,7 @@ async fn poll_gasless_status(
         chain_id,
     }
     .poll(
-        profile,
+        client.profile.as_deref(),
         |elapsed, s: &crate::api::gasless::GaslessStatusResponse| {
             if let Some(hash) = s.mined_hash() {
                 mined_hash = Some(hash.to_owned());

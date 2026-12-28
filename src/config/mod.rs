@@ -782,6 +782,10 @@ mod tests {
             .insert("other".to_string(), types::Profile::default());
         let env = resolve_env(&global_with(None, None), &config).unwrap();
         assert_eq!(env.profile.as_deref(), Some("other"));
+        // Recovery hints must remember the profile even without an explicit flag.
+        let output = crate::output::OutputHandler::new(crate::cli::OutputFormat::Json, false, true);
+        let client = crate::api::client_for(&global_with(None, None), &config, &output).unwrap();
+        assert_eq!(client.profile.as_deref(), Some("other"));
         let env = resolve_env(&global_with(Some("stg"), None), &config).unwrap();
         assert_eq!(env.profile.as_deref(), Some("stg"));
         assert_eq!(env.base_url, "https://staging.example.com");

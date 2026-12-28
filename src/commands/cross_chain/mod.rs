@@ -199,6 +199,7 @@ pub async fn run(
     }
 
     // Step 4: Handle allowance if needed (EVM origin)
+    let mut approval_hash = None;
     if let Some(ref issues) = selected.issues {
         if let Some(ref allowance) = issues.allowance {
             if let Some(signer) = origin_wallet.evm_signer() {
@@ -214,7 +215,7 @@ pub async fn run(
                 // structured error instead of silently submitting chain_id=0
                 // (a real, attestable network).
                 let origin_chain_id = origin.evm_chain_id()?;
-                crate::chain::evm::EvmExecutor::ensure_allowance(
+                approval_hash = crate::chain::evm::EvmExecutor::approve_if_needed(
                     &origin_rpc.url,
                     origin_chain_id,
                     signer.clone(),
@@ -289,10 +290,10 @@ pub async fn run(
                         tx_hash,
                         chain: origin.name,
                     }
-                    .suggestion(global.profile.as_deref()),
+                    .suggestion(client.profile.as_deref()),
                 );
             }
-            rpc.enrich_rpc_error(e, origin)
+            rpc.enrich_rpc_error(e, origin).with_approval(approval_hash)
         })?;
 
         match result {
@@ -431,7 +432,7 @@ pub async fn run(
         chain: origin.name,
     }
     .poll(
-        global.profile.as_deref(),
+        client.profile.as_deref(),
         |elapsed, status: &crate::api::cross_chain::CrossChainStatusResponse| {
             spinner.set_message(format!("Status: {} ({}s)", status.status, elapsed));
         },

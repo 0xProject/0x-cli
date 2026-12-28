@@ -51,6 +51,8 @@ A simulation failure is **ambiguous**: it can be a transient infrastructure issu
 
 Never repeat a trade while its outcome is unknown. A submitted trade returns `retryable: false` on exit 12. For a regular swap or token approval, check `error.details.tx_hash` on its block explorer. Only Gasless and bridge transfers support `0x status`.
 
+If an EVM broadcast is interrupted or the RPC reply is lost, the CLI returns the locally signed transaction hash. The hash alone does not confirm acceptance. Check for the original transaction and do not resubmit it.
+
 On exit 20 during EVM swap preparation, `error.details.approval_tx_hash` identifies an already confirmed token approval. The swap has not been sent. For bridge and Gasless recovery, keep the suggested `--profile` even if your active profile has changed.
 
 If a timeout wrapper reports exit 124, check stdout for the CLI's exit-12 JSON. If the process was killed before it wrote a result, verify the original transaction in the wallet or on the block explorer before taking any further action.

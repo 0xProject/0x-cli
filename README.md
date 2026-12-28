@@ -437,6 +437,11 @@ Cancelling during EVM swap preparation, including nonce or gas lookup, exits 20
 without sending the swap. If a token approval already confirmed, the CLI reports
 it separately in `error.details.approval_tx_hash`.
 
+Once an EVM approval or swap broadcast starts, interrupting it, losing the RPC
+reply or waiting 120 seconds for that reply returns exit 12 with the signed
+transaction hash. The node may have accepted it. Check the hash before taking
+any further action. An unresolved approval stops the swap.
+
 If you press Ctrl-C or send SIGTERM on Unix while waiting for an EVM approval or
 swap receipt, Solana confirmation, bridge status or Gasless status, the CLI returns
 the same pending result. An interrupted approval stops before the swap. A timeout

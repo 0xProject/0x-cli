@@ -2,13 +2,15 @@ use crate::api::poll::interrupted;
 use crate::chain::retry::{with_retry, DEFAULT_RPC_RETRIES};
 use crate::cli::ApprovalStrategy;
 use crate::error::{CliError, ErrorCode};
-use alloy::network::TransactionBuilder;
+use alloy::consensus::TxEnvelope;
+use alloy::network::{Ethereum, TransactionBuilder};
 use alloy::primitives::{Address, Bytes, U256};
-use alloy::providers::{Provider, ProviderBuilder};
+use alloy::providers::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy::rpc::types::TransactionRequest;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
+use std::future::Future;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -116,90 +118,105 @@ impl EvmExecutor {
         dry_run: bool,
         on_status: &dyn Fn(&str),
     ) -> Result<Option<String>, CliError> {
-        let address = signer.address();
+        let prepare = async {
+            let address = signer.address();
 
-        let provider = ProviderBuilder::new()
-            .wallet(signer)
-            .connect(rpc_url)
-            .await
-            .map_err(|e| CliError::Api {
-                code: ErrorCode::RpcError,
-                message: format!("Failed to connect to RPC: {e}"),
+            let provider = ProviderBuilder::new()
+                .wallet(signer)
+                .connect(rpc_url)
+                .await
+                .map_err(|e| CliError::Api {
+                    code: ErrorCode::RpcError,
+                    message: format!("Failed to connect to RPC: {e}"),
+                    status: None,
+                    details: None,
+                    suggestion: Some(format!("Check the RPC URL: {rpc_url}")),
+                })?;
+
+            Self::verify_chain_id(&provider, chain_id, rpc_url).await?;
+
+            let token_addr = Address::from_str(sell_token).map_err(|e| CliError::Api {
+                code: ErrorCode::InputInvalid,
+                message: format!("Invalid sell token address: {e}"),
                 status: None,
                 details: None,
-                suggestion: Some(format!("Check the RPC URL: {rpc_url}")),
+                suggestion: None,
+            })?;
+            let spender_addr = Address::from_str(spender).map_err(|e| CliError::Api {
+                code: ErrorCode::InputInvalid,
+                message: format!("Invalid spender address: {e}"),
+                status: None,
+                details: None,
+                suggestion: None,
+            })?;
+            let sell_amount_u256 = U256::from_str(sell_amount).map_err(|e| CliError::Api {
+                code: ErrorCode::InputInvalid,
+                message: format!("Invalid sell amount '{sell_amount}': {e}"),
+                status: None,
+                details: None,
+                suggestion: None,
             })?;
 
-        Self::verify_chain_id(&provider, chain_id, rpc_url).await?;
-
-        let token_addr = Address::from_str(sell_token).map_err(|e| CliError::Api {
-            code: ErrorCode::InputInvalid,
-            message: format!("Invalid sell token address: {e}"),
-            status: None,
-            details: None,
-            suggestion: None,
-        })?;
-        let spender_addr = Address::from_str(spender).map_err(|e| CliError::Api {
-            code: ErrorCode::InputInvalid,
-            message: format!("Invalid spender address: {e}"),
-            status: None,
-            details: None,
-            suggestion: None,
-        })?;
-        let sell_amount_u256 = U256::from_str(sell_amount).map_err(|e| CliError::Api {
-            code: ErrorCode::InputInvalid,
-            message: format!("Invalid sell amount '{sell_amount}': {e}"),
-            status: None,
-            details: None,
-            suggestion: None,
-        })?;
-
-        on_status("Checking token allowance...");
-        let contract = IERC20::new(token_addr, &provider);
-        // Idempotent read — safe to retry on transient RPC failures.
-        let current_allowance = with_retry(DEFAULT_RPC_RETRIES, || async {
-            contract.allowance(address, spender_addr).call().await
-        })
-        .await
-        .map_err(|e| CliError::Transaction {
-            code: ErrorCode::RpcError,
-            message: format!("Failed to check allowance: {e}"),
-            tx_hash: None,
-            suggestion: None,
-        })?;
-
-        if current_allowance >= sell_amount_u256 {
-            return Ok(None);
-        }
-
-        if dry_run {
-            on_status("Approval needed (skipped in dry-run)");
-            return Ok(None);
-        }
-
-        let approve_amount = match approval_strategy {
-            ApprovalStrategy::Exact => sell_amount_u256,
-            ApprovalStrategy::Unlimited => U256::MAX,
-        };
-
-        on_status("Sending token approval...");
-        let pending = contract
-            .approve(spender_addr, approve_amount)
-            .send()
+            on_status("Checking token allowance...");
+            let contract = IERC20::new(token_addr, &provider);
+            // Idempotent read — safe to retry on transient RPC failures.
+            let current_allowance = with_retry(DEFAULT_RPC_RETRIES, || async {
+                contract.allowance(address, spender_addr).call().await
+            })
             .await
             .map_err(|e| CliError::Transaction {
-                code: ErrorCode::SigningFailed,
-                message: format!("Failed to send approval: {e}"),
+                code: ErrorCode::RpcError,
+                message: format!("Failed to check allowance: {e}"),
                 tx_hash: None,
                 suggestion: None,
             })?;
 
+            if current_allowance >= sell_amount_u256 {
+                return Ok(None);
+            }
+
+            if dry_run {
+                on_status("Approval needed (skipped in dry-run)");
+                return Ok(None);
+            }
+
+            let approve_amount = match approval_strategy {
+                ApprovalStrategy::Exact => sell_amount_u256,
+                ApprovalStrategy::Unlimited => U256::MAX,
+            };
+
+            let tx = contract
+                .approve(spender_addr, approve_amount)
+                .into_transaction_request();
+            let signed = provider
+                .fill(tx)
+                .await
+                .map_err(|e| send_error("approval", e))?;
+            let envelope = signed
+                .try_into_envelope()
+                .map_err(|_| send_error("approval", "missing signed transaction"))?;
+            Ok(Some((provider, envelope)))
+        };
+
+        let interrupt = interrupted();
+        tokio::pin!(interrupt);
+        let prepared = tokio::select! {
+            biased;
+            () = &mut interrupt => return Err(CliError::UserCancelled),
+            result = prepare => result?,
+        };
+        let Some((provider, envelope)) = prepared else {
+            return Ok(None);
+        };
+
+        on_status("Sending token approval...");
+        let pending = broadcast(&provider, envelope, "approval", &mut interrupt).await?;
         let approval_hash = format!("{:?}", pending.tx_hash());
         on_status(&format!("Approval tx sent: {approval_hash}"));
 
         let receipt = tokio::select! {
             biased;
-            () = interrupted() => {
+            () = interrupt => {
                 return Err(receipt_unknown(approval_hash, "Approval sent. Confirmation interrupted.".into()));
             }
             result = tokio::time::timeout(Duration::from_secs(120), pending.get_receipt()) => result,
@@ -298,12 +315,10 @@ impl EvmExecutor {
             Err(err) => return Err(err.with_approval(approval_hash)),
         };
 
-        // Once the send starts, wait for the hash even if the user interrupts.
         on_status("Sending swap transaction...");
-        let pending = provider
-            .send_tx_envelope(envelope)
+        let pending = broadcast(&provider, envelope, "transaction", &mut interrupt)
             .await
-            .map_err(|err| send_error(err).with_approval(approval_hash))?;
+            .map_err(|err| err.with_approval(approval_hash))?;
 
         let tx_hash = format!("{:?}", pending.tx_hash());
         on_status(&format!("Transaction sent: {tx_hash}"));
@@ -383,7 +398,7 @@ impl EvmExecutor {
         gas_price: Option<&str>,
         dry_run: bool,
         on_status: &dyn Fn(&str),
-    ) -> Result<Option<(impl Provider, alloy::consensus::TxEnvelope)>, CliError> {
+    ) -> Result<Option<(impl Provider, TxEnvelope)>, CliError> {
         let address = signer.address();
         let provider = ProviderBuilder::new()
             .wallet(signer)
@@ -488,18 +503,52 @@ impl EvmExecutor {
             return Ok(None);
         }
 
-        let signed = provider.fill(tx).await.map_err(send_error)?;
+        let signed = provider
+            .fill(tx)
+            .await
+            .map_err(|e| send_error("transaction", e))?;
         let envelope = signed
             .try_into_envelope()
-            .map_err(|_| send_error("missing signed transaction"))?;
+            .map_err(|_| send_error("transaction", "missing signed transaction"))?;
         Ok(Some((provider, envelope)))
     }
 }
 
-fn send_error(err: impl std::fmt::Display) -> CliError {
+/// The signed hash is known before the node replies. Once the request is in
+/// flight, losing the reply does not tell us whether the node accepted it.
+async fn broadcast(
+    provider: &impl Provider,
+    envelope: TxEnvelope,
+    operation: &str,
+    interrupt: impl Future<Output = ()>,
+) -> Result<PendingTransactionBuilder<Ethereum>, CliError> {
+    let hash = *envelope.tx_hash();
+    let unknown = |reason: &str| {
+        receipt_unknown(
+            format!("{hash:?}"),
+            format!("The {operation} broadcast {reason}. It may have been submitted."),
+        )
+    };
+    let result = tokio::select! {
+        biased;
+        result = provider.send_tx_envelope(envelope) => result,
+        () = interrupt => return Err(unknown("was interrupted")),
+        () = tokio::time::sleep(Duration::from_secs(120)) => return Err(unknown("timed out after 120s")),
+    };
+    match result {
+        Ok(pending) if *pending.tx_hash() == hash => Ok(pending),
+        Ok(_) => Err(unknown("returned a different hash")),
+        Err(e) if e.is_transport_error() || e.is_null_resp() || e.is_deser_error() => {
+            Err(unknown("did not return a usable response"))
+        }
+        Err(e) => Err(send_error(operation, e)),
+    }
+}
+
+fn send_error(operation: &str, err: impl std::fmt::Display) -> CliError {
     CliError::Transaction {
         code: ErrorCode::SigningFailed,
-        message: format!("Failed to send transaction: {err}"),
+        message: format!("Failed to send {operation}: {err}"),
         tx_hash: None,
         suggestion: None,
     }

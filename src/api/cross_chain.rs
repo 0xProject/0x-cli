@@ -1,4 +1,4 @@
-use super::ApiClient;
+use super::{ApiClient, EndpointKind};
 use crate::error::CliError;
 use serde::{Deserialize, Serialize};
 
@@ -455,14 +455,35 @@ impl ApiClient {
         origin_chain: &str,
         origin_tx_hash: &str,
     ) -> Result<CrossChainStatusResponse, CliError> {
-        self.get(
-            "/cross-chain/status",
-            &[
-                ("originChain", origin_chain),
-                ("originTxHash", origin_tx_hash),
-            ],
+        self.cross_chain_status(origin_chain, origin_tx_hash, EndpointKind::CrossChain)
+            .await
+    }
+
+    pub(crate) async fn get_submitted_bridge_status(
+        &self,
+        origin_chain: &str,
+        origin_tx_hash: &str,
+    ) -> Result<CrossChainStatusResponse, CliError> {
+        self.cross_chain_status(
+            origin_chain,
+            origin_tx_hash,
+            EndpointKind::SubmittedBridgeStatus,
         )
         .await
+    }
+
+    async fn cross_chain_status(
+        &self,
+        origin_chain: &str,
+        origin_tx_hash: &str,
+        endpoint: EndpointKind,
+    ) -> Result<CrossChainStatusResponse, CliError> {
+        let path = "/cross-chain/status";
+        let req = self.client.get(format!("{}{path}", self.base_url)).query(&[
+            ("originChain", origin_chain),
+            ("originTxHash", origin_tx_hash),
+        ]);
+        self.send(path, req, endpoint).await
     }
 }
 

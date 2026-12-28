@@ -79,6 +79,7 @@ pub(crate) enum EndpointKind {
     Gasless,
     Solana,
     CrossChain,
+    SubmittedBridgeStatus,
     Other,
 }
 
@@ -102,7 +103,7 @@ impl EndpointKind {
     fn entitlement_label(self) -> Option<&'static str> {
         match self {
             Self::Solana => Some("the Solana API"),
-            Self::CrossChain => Some("the cross-chain API"),
+            Self::CrossChain | Self::SubmittedBridgeStatus => Some("the cross-chain API"),
             _ => None,
         }
     }
@@ -320,7 +321,7 @@ impl ApiClient {
     ) -> Result<T, CliError> {
         let url = format!("{}{}", self.base_url, path);
         let req = self.client.get(&url).query(params);
-        self.send(path, req).await
+        self.send(path, req, EndpointKind::from_path(path)).await
     }
 
     /// POST with a JSON body. Retries on 408/425/429/5xx via middleware.
@@ -331,21 +332,20 @@ impl ApiClient {
     ) -> Result<T, CliError> {
         let url = format!("{}{}", self.base_url, path);
         let req = self.client.post(&url).json(body);
-        self.send(path, req).await
+        self.send(path, req, EndpointKind::from_path(path)).await
     }
 
     /// Send a request and decode the response. Retries on transient failures
     /// (408/425/429/5xx, network errors) are handled by the
     /// `RetryTransientMiddleware`; this function only sees the final response
     /// (or the final network error after retries are exhausted).
-    #[tracing::instrument(skip(self, req), fields(path = path, status))]
+    #[tracing::instrument(skip(self, req, endpoint), fields(path = path, status))]
     async fn send<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         req: reqwest_middleware::RequestBuilder,
+        endpoint: EndpointKind,
     ) -> Result<T, CliError> {
-        let endpoint = EndpointKind::from_path(path);
-
         let response = req.send().await.map_err(|e| map_send_error(&e))?;
         let response = self.check_response_status(endpoint, response).await?;
         let code = response.status().as_u16();
@@ -519,13 +519,20 @@ impl ApiClient {
         let (code, message, details) = if let Some(ref err) = parsed {
             let nested_name = err.data.as_ref().and_then(extract_nested_name);
             let primary_name = err.name.as_deref().or(nested_name.as_deref());
-            let code = primary_name.and_then(error_code_for_api_name).unwrap_or(
-                if status == 401 || status == 403 || status == 451 {
-                    auth_default
-                } else {
-                    ErrorCode::ApiError
-                },
-            );
+            // The status service can return this 404 before it sees the origin
+            // transaction. Only the post-submit poll should retry the lookup.
+            let code = match (endpoint, status, primary_name) {
+                (EndpointKind::SubmittedBridgeStatus, 404, Some("TRANSACTION_NOT_FOUND")) => {
+                    ErrorCode::BridgeTimeout
+                }
+                _ => primary_name.and_then(error_code_for_api_name).unwrap_or(
+                    if matches!(status, 401 | 403 | 451) {
+                        auth_default
+                    } else {
+                        ErrorCode::ApiError
+                    },
+                ),
+            };
 
             let msg = err
                 .message

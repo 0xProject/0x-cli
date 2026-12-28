@@ -212,6 +212,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_submitted_bridge_retries_transaction_not_found() {
+        use crate::api::{ApiClient, EndpointKind};
+        let client = ApiClient::new("test".into(), 30).unwrap();
+        let missing = r#"{"name":"TRANSACTION_NOT_FOUND"}"#;
+        let unknown = r#"{"name":"BRIDGE_UNKNOWN"}"#;
+        let tracking = EndpointKind::SubmittedBridgeStatus;
+        for (endpoint, status, body) in [
+            (EndpointKind::CrossChain, 404, missing),
+            (tracking, 404, unknown),
+            (tracking, 400, missing),
+        ] {
+            assert_eq!(
+                client.map_api_error(endpoint, status, body).code(),
+                ErrorCode::ApiError
+            );
+        }
+
+        let mut reads = [Err(client.map_api_error(tracking, 404, missing)), Ok(true)].into_iter();
+        let start = tokio::time::Instant::now();
+        let result = Submitted::Bridge {
+            tx_hash: "0xabc",
+            chain: "base",
+        }
+        .poll(
+            None,
+            |_, _| {},
+            || std::future::ready(reads.next().unwrap()),
+            |done| *done,
+            std::future::pending(),
+        )
+        .await;
+        assert!(result.unwrap());
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn edge_error_stops_after_one_lookup_and_keeps_the_profile() {
         let start = tokio::time::Instant::now();
         let error = Submitted::Bridge {

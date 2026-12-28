@@ -567,12 +567,9 @@ async fn broadcast(
     match result {
         Ok(pending) if *pending.tx_hash() == hash => Ok(pending),
         Ok(_) => Err(unknown("returned a different hash")),
-        // A node may time out after accepting the transaction, or already
-        // have it in its pool. Neither reply is a definitive rejection.
         Err(e)
-            if e.as_error_resp().is_some_and(|rpc| {
-                rpc.code == -32002 || rpc.message.eq_ignore_ascii_case("already known")
-            }) =>
+            if e.as_error_resp()
+                .is_some_and(|rpc| ambiguous_broadcast_reply(rpc.code, &rpc.message)) =>
         {
             Err(unknown("could not be confirmed by the node"))
         }
@@ -581,6 +578,20 @@ async fn broadcast(
         }
         Err(e) => Err(send_error(operation, e)),
     }
+}
+
+// Nodes use different codes for timeouts, and can report an already-imported
+// transaction with the same code as a definite rejection (e.g. insufficient funds).
+fn ambiguous_broadcast_reply(code: i64, message: &str) -> bool {
+    let message = message.trim().to_ascii_lowercase();
+    if message.starts_with("execution reverted") {
+        return false;
+    }
+    code == -32002
+        || message.contains("timed out")
+        || message.contains("timeout")
+        || message.contains("already known")
+        || message.contains("already imported")
 }
 
 fn send_error(operation: &str, err: impl std::fmt::Display) -> CliError {
@@ -732,8 +743,23 @@ mod tests {
     async fn only_ambiguous_rpc_errors_keep_the_signed_hash() {
         for (code, message, ambiguous) in [
             (-32002, "request timed out", true),
+            (-32000, "request timed out", true),
+            (-32015, "remote endpoint request timeout", true),
+            (
+                -32016,
+                "eth_sendRawTransaction request was canceled due to enabled timeout.",
+                true,
+            ),
             (-32000, "already known", true),
+            (-32003, "transaction already imported", true),
+            (
+                -32010,
+                "Transaction with the same hash was already imported.",
+                true,
+            ),
             (-32000, "insufficient funds", false),
+            (-32003, "Insufficient funds for gas * price + value", false),
+            (3, "execution reverted: timeout", false),
         ] {
             let rpc = Asserter::new();
             let error = serde_json::json!({ "code": code, "message": message });

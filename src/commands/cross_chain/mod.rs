@@ -435,7 +435,7 @@ pub async fn run(
         |elapsed, status: &crate::api::cross_chain::CrossChainStatusResponse| {
             spinner.set_message(format!("Status: {} ({}s)", status.status, elapsed));
         },
-        || client.get_cross_chain_status(&origin_chain_id, &origin_tx_hash),
+        || client.get_submitted_bridge_status(&origin_chain_id, &origin_tx_hash),
         |s| s.is_terminal(),
         interrupt,
     )

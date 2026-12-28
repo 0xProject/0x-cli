@@ -329,7 +329,7 @@ pub enum SecretStorage {
 
 /// Profile names become TOML table keys and CLI arguments — keep them to a
 /// safe charset. `default` is reserved for `0x config use default`.
-fn validate_profile_name(name: &str) -> Result<(), CliError> {
+pub(crate) fn validate_profile_name(name: &str) -> Result<(), CliError> {
     if name.is_empty()
         || name == "default"
         || !name

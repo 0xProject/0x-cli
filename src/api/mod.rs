@@ -164,6 +164,9 @@ pub(crate) fn suggestion_for_error_code(code: ErrorCode, endpoint: EndpointKind)
     }
 }
 
+// The HTTP middleware and post-submit status polling must both back off here.
+const EDGE_ERRORS: std::ops::RangeInclusive<u16> = 520..=526;
+
 /// Retry policy for the 0x HTTP client. Matches the team's
 /// `Retry429Strategy` (apps-rs/fee-wallets-ops/src/reqwest_utils.rs) but
 /// widens the retry set to include 408 (Request Timeout), 425 (Too Early),
@@ -182,7 +185,7 @@ impl RetryableStrategy for Retry0xStrategy {
                 let code = resp.status().as_u16();
                 if matches!(code, 408 | 425 | 429) {
                     Some(Retryable::Transient)
-                } else if (520..=526).contains(&code) {
+                } else if EDGE_ERRORS.contains(&code) {
                     // Don't compound a CF edge failure with retries.
                     Some(Retryable::Fatal)
                 } else if resp.status().is_server_error() {
@@ -415,7 +418,7 @@ impl ApiClient {
         // Cloudflare edge errors (520-526): upstream origin issue. Surfaced
         // as a non-retryable server error — the middleware deliberately
         // excludes this range so we don't hammer a sick edge.
-        if (520..=526).contains(&code) {
+        if EDGE_ERRORS.contains(&code) {
             let body = response.text().await.unwrap_or_default();
             return Err(CliError::Api {
                 code: ErrorCode::InternalServerError,

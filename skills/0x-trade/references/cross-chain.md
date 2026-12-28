@@ -70,6 +70,7 @@ Some Solana-origin routes (Circle CCTP: `circle_forwarder_fast`, `circle_forward
 ```
 
 - `--chain` is the **origin** chain.
+- Use the same `--profile` as the original transfer. If only the approval was sent, check its hash on the block explorer. Bridge tracking starts with the origin transfer.
 - A completed `0x status` lookup exits **0**, even if the bridge failed. Use `data.terminal` and `data.successful` to interpret the bridge outcome. `data.transactions[]` lists per-chain transaction hashes and any explorer links.
 - `data.status: bridge_failed` is terminal. Read `data.failure.status` and use `data.failure.reason` when present, with `data.failure_reason` as the legacy fallback. Tell the user what happens to the funds:
 

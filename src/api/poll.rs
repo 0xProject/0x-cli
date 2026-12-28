@@ -5,7 +5,7 @@ use crate::error::{CliError, ErrorCode};
 use std::future::Future;
 use std::time::Duration;
 
-/// Listen only while waiting for an already submitted trade. GNU timeout
+/// Listen for cancellation during execution and confirmation. GNU timeout
 /// sends SIGTERM on Unix, while Ctrl-C uses the platform interrupt handler.
 pub(crate) async fn interrupted() {
     #[cfg(unix)]
@@ -88,11 +88,34 @@ pub(crate) enum Submitted<'a> {
 }
 
 impl Submitted<'_> {
+    pub(crate) fn suggestion(&self, profile: Option<&str>) -> String {
+        let lookup = match self {
+            Self::Bridge { tx_hash, chain } => {
+                format!("{tx_hash} --type cross-chain --chain {chain}")
+            }
+            Self::Gasless {
+                trade_hash,
+                chain_id,
+            } => format!("{trade_hash} --type gasless --chain {chain_id}"),
+        };
+        let mut hint = format!("Do not resubmit. Track with 0x status {lookup} --poll");
+        if let Some(name) = profile {
+            // A hand-edited config can contain names unsuitable for a shell command.
+            if crate::config::validate_profile_name(name).is_ok() {
+                hint.push_str(&format!(" --profile={name}"));
+            } else {
+                hint.push_str(" (reuse your original --profile)");
+            }
+        }
+        hint
+    }
+
     /// Retry only the status GET. Bound requests, HTTP retries and sleeps
     /// together, even if the status service stalls.
     pub(crate) async fn poll<T, F, Fut>(
         self,
-        on_status: impl Fn(u64, &T),
+        profile: Option<&str>,
+        mut on_status: impl FnMut(u64, &T),
         mut fetch: F,
         is_terminal: impl Fn(&T) -> bool,
         interrupt: impl Future<Output = ()>,
@@ -115,8 +138,14 @@ impl Submitted<'_> {
                             return Ok(status);
                         }
                     }
+                    Err(CliError::Api {
+                        status: Some(status),
+                        ..
+                    }) if super::EDGE_ERRORS.contains(&status) => {
+                        return Err(format!("status lookup failed (HTTP {status}). Wait a few minutes before checking again"));
+                    }
                     Err(err) if err.code().retryable() => {}
-                    Err(err) => return Err(err.code()),
+                    Err(err) => return Err(format!("status lookup failed ({})", err.code())),
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
@@ -125,28 +154,25 @@ impl Submitted<'_> {
             biased;
             result = poll => match result {
                 Ok(status) => return Ok(status),
-                Err(code) => format!("status lookup failed ({code})"),
+                Err(reason) => reason,
             },
             () = tokio::time::sleep(budget) => format!("status still unknown after {}s", budget.as_secs()),
             () = interrupt => "tracking interrupted before confirmation".into(),
         };
+        let suggestion = Some(self.suggestion(profile));
         Err(match self {
-            Self::Bridge { tx_hash, chain } => CliError::Transaction {
+            Self::Bridge { tx_hash, .. } => CliError::Transaction {
                 code: ErrorCode::BridgeTimeout,
                 message: format!("Origin transaction {tx_hash} submitted. Bridge {reason}."),
                 tx_hash: Some(tx_hash.into()),
-                suggestion: Some(format!(
-                    "Do not resubmit. Track with 0x status {tx_hash} --type cross-chain --chain {chain} --poll"
-                )),
+                suggestion,
             },
-            Self::Gasless { trade_hash, chain_id } => CliError::Api {
+            Self::Gasless { trade_hash, .. } => CliError::Api {
                 code: ErrorCode::TransactionTimeout,
                 message: format!("Gasless trade {trade_hash} submitted. Trade {reason}."),
                 status: None,
                 details: Some(serde_json::json!({ "trade_hash": trade_hash })),
-                suggestion: Some(format!(
-                    "Do not resubmit. Track with 0x status {trade_hash} --type gasless --chain {chain_id} --poll"
-                )),
+                suggestion,
             },
         })
     }
@@ -157,11 +183,11 @@ mod tests {
     use super::*;
     use crate::error::ErrorDetail;
 
-    fn unavailable() -> CliError {
+    fn unavailable(status: u16) -> CliError {
         CliError::Api {
             code: ErrorCode::InternalServerError,
             message: "Status unavailable".into(),
-            status: Some(503),
+            status: Some(status),
             details: None,
             suggestion: None,
         }
@@ -169,12 +195,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn submitted_bridge_keeps_polling_after_a_transient_status_error() {
-        let mut reads = [Err(unavailable()), Ok(false), Ok(true)].into_iter();
+        let mut reads = [Err(unavailable(503)), Ok(false), Ok(true)].into_iter();
         let result = Submitted::Bridge {
             tx_hash: "0xabc",
             chain: "base",
         }
         .poll(
+            None,
             |_, _| {},
             || std::future::ready(reads.next().unwrap()),
             |done| *done,
@@ -182,6 +209,31 @@ mod tests {
         )
         .await;
         assert!(result.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edge_error_stops_after_one_lookup_and_keeps_the_profile() {
+        let start = tokio::time::Instant::now();
+        let error = Submitted::Bridge {
+            tx_hash: "0xabc",
+            chain: "base",
+        }
+        .poll(
+            Some("stg"),
+            |_, _: &()| {},
+            || std::future::ready(Err(unavailable(522))),
+            |_| false,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(error.exit_code(), 12);
+        let detail = ErrorDetail::from(&error);
+        assert!(!detail.retryable);
+        assert!(detail.message.contains("522"));
+        assert_eq!(detail.details.unwrap()["tx_hash"], "0xabc");
+        assert!(detail.suggestion.unwrap().ends_with("--poll --profile=stg"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -193,13 +245,14 @@ mod tests {
             chain: "base",
         }
         .poll(
+            None,
             |_, _| {},
             || {
                 reads += 1;
                 let first = reads == 1;
                 async move {
                     if first {
-                        return Err(unavailable());
+                        return Err(unavailable(503));
                     }
                     std::future::pending::<Result<(), CliError>>().await
                 }
@@ -230,6 +283,7 @@ mod tests {
             chain_id: 8453,
         }
         .poll(
+            Some("stage"),
             |_, _: &()| {},
             || std::future::ready(Err(CliError::api_key_missing())),
             |_| false,
@@ -246,7 +300,7 @@ mod tests {
         assert!(detail
             .suggestion
             .unwrap()
-            .contains("0x status 0xdef --type gasless --chain 8453 --poll"));
+            .contains("0x status 0xdef --type gasless --chain 8453 --poll --profile=stage"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -256,6 +310,7 @@ mod tests {
             chain: "base",
         }
         .poll(
+            None,
             |_, _: &()| {},
             std::future::pending,
             |_| false,

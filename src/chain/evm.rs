@@ -1,3 +1,4 @@
+use crate::api::poll::interrupted;
 use crate::chain::retry::{with_retry, DEFAULT_RPC_RETRIES};
 use crate::cli::ApprovalStrategy;
 use crate::error::{CliError, ErrorCode};
@@ -168,7 +169,13 @@ impl EvmExecutor {
         let approval_hash = format!("{:?}", pending.tx_hash());
         on_status(&format!("Approval tx sent: {approval_hash}"));
 
-        let receipt = tokio::time::timeout(Duration::from_secs(120), pending.get_receipt()).await;
+        let receipt = tokio::select! {
+            biased;
+            () = interrupted() => {
+                return Err(receipt_unknown(approval_hash, "Approval sent. Confirmation interrupted.".into()));
+            }
+            result = tokio::time::timeout(Duration::from_secs(120), pending.get_receipt()) => result,
+        };
 
         match receipt {
             Ok(Ok(r)) => {
@@ -245,19 +252,28 @@ impl EvmExecutor {
 
         let address = signer.address();
 
-        let provider = ProviderBuilder::new()
-            .wallet(signer)
-            .connect(rpc_url)
-            .await
-            .map_err(|e| CliError::Api {
-                code: ErrorCode::RpcError,
-                message: format!("Failed to connect to RPC: {e}"),
-                status: None,
-                details: None,
-                suggestion: Some(format!("Check the RPC URL: {rpc_url}")),
-            })?;
+        // Tokio keeps signal handlers installed after an approval. Keep listening
+        // through preflight so cancellation can still prevent the swap.
+        let interrupt = interrupted();
+        tokio::pin!(interrupt);
+        let provider = tokio::select! {
+            biased;
+            () = &mut interrupt => return Err(CliError::UserCancelled),
+            result = ProviderBuilder::new().wallet(signer).connect(rpc_url) => result,
+        }
+        .map_err(|e| CliError::Api {
+            code: ErrorCode::RpcError,
+            message: format!("Failed to connect to RPC: {e}"),
+            status: None,
+            details: None,
+            suggestion: Some(format!("Check the RPC URL: {rpc_url}")),
+        })?;
 
-        Self::verify_chain_id(&provider, chain_id, rpc_url).await?;
+        tokio::select! {
+            biased;
+            () = &mut interrupt => return Err(CliError::UserCancelled),
+            result = Self::verify_chain_id(&provider, chain_id, rpc_url) => result?,
+        }
 
         // Step 2: Build the swap transaction
         let to_addr = Address::from_str(to).map_err(|e| CliError::Api {
@@ -321,10 +337,14 @@ impl EvmExecutor {
         // Display string to tell them apart so a 429 from the public RPC
         // doesn't masquerade as "the transaction would revert".
         on_status("Simulating transaction...");
-        with_retry(DEFAULT_RPC_RETRIES, || async {
+        let simulation = with_retry(DEFAULT_RPC_RETRIES, || async {
             provider.call(tx.clone()).await
-        })
-        .await
+        });
+        tokio::select! {
+            biased;
+            () = &mut interrupt => return Err(CliError::UserCancelled),
+            result = simulation => result,
+        }
         .map_err(|e| {
             let code = classify_call_error(&e);
             let (message, suggestion) = if code == ErrorCode::SimulationFailed {
@@ -349,7 +369,7 @@ impl EvmExecutor {
             return Ok(SwapResult::DryRun);
         }
 
-        // Step 4: Send
+        // Let the send finish so a signal during broadcast cannot discard its hash.
         on_status("Sending swap transaction...");
         let pending = provider
             .send_transaction(tx)
@@ -369,7 +389,7 @@ impl EvmExecutor {
         let receipt = tokio::select! {
             biased;
             result = tokio::time::timeout(Duration::from_secs(120), pending.get_receipt()) => result,
-            () = crate::api::poll::interrupted() => {
+            () = interrupt => {
                 return Err(receipt_unknown(tx_hash, "Transaction sent. Confirmation interrupted.".into()));
             }
         };

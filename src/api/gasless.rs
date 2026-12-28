@@ -150,6 +150,15 @@ pub struct GaslessTransaction {
 }
 
 impl GaslessStatusResponse {
+    /// Before final confirmation only `succeeded` identifies a mined transaction.
+    /// A `submitted` response can include competing transactions.
+    pub(crate) fn mined_hash(&self) -> Option<&str> {
+        match (self.status.as_str(), self.transactions.as_slice()) {
+            ("succeeded" | "confirmed", [tx]) => tx.hash.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether this is a terminal (final) state.
     pub fn is_terminal(&self) -> bool {
         matches!(self.status.as_str(), "confirmed" | "failed")
@@ -262,6 +271,20 @@ fn validate_trade_hash(trade_hash: &str) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_mined_transaction_identifies_the_gasless_swap() {
+        let mut status: GaslessStatusResponse = serde_json::from_value(serde_json::json!({
+            "status": "submitted",
+            "transactions": [{"hash": "0xabc"}]
+        }))
+        .unwrap();
+        assert_eq!(status.mined_hash(), None);
+        status.status = "succeeded".into();
+        assert_eq!(status.mined_hash(), Some("0xabc"));
+        status.transactions.push(status.transactions[0].clone());
+        assert_eq!(status.mined_hash(), None);
+    }
 
     #[test]
     fn trade_hash_validation_accepts_0x_prefixed_hex() {

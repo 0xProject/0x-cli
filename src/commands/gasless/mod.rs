@@ -204,6 +204,7 @@ pub async fn run_gasless(
         &client,
         &submit_resp.trade_hash,
         chain_id,
+        global.profile.as_deref(),
         spinner.progress_bar(),
     )
     .await?;
@@ -246,19 +247,25 @@ pub async fn run_gasless(
     Ok(output.emit_success("swap", &result, metadata, warnings, exit_code))
 }
 
-/// Poll gasless status until terminal state. ~5 min total, 5 s interval.
+/// Poll Gasless status for up to 10 minutes.
 async fn poll_gasless_status(
     client: &ApiClient,
     trade_hash: &str,
     chain_id: u64,
+    profile: Option<&str>,
     spinner: Option<&indicatif::ProgressBar>,
 ) -> Result<crate::api::gasless::GaslessStatusResponse, CliError> {
-    crate::api::poll::Submitted::Gasless {
+    let mut mined_hash = None;
+    let mut result = crate::api::poll::Submitted::Gasless {
         trade_hash,
         chain_id,
     }
     .poll(
+        profile,
         |elapsed, s: &crate::api::gasless::GaslessStatusResponse| {
+            if let Some(hash) = s.mined_hash() {
+                mined_hash = Some(hash.to_owned());
+            }
             if let Some(sp) = spinner {
                 sp.set_message(format!("Status: {} ({}s elapsed)", s.status, elapsed));
             }
@@ -267,5 +274,16 @@ async fn poll_gasless_status(
         |s| s.is_terminal(),
         crate::api::poll::interrupted(),
     )
-    .await
+    .await;
+    if let (
+        Err(CliError::Api {
+            details: Some(details),
+            ..
+        }),
+        Some(hash),
+    ) = (&mut result, mined_hash)
+    {
+        details["tx_hash"] = hash.into();
+    }
+    result
 }

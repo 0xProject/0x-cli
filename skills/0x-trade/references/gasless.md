@@ -27,7 +27,7 @@ What happens under the hood:
 1. Quote fetched; balance shortfalls exit 6 (`INSUFFICIENT_BALANCE`) before anything is signed.
 2. The CLI validates the EIP-712 payloads (domain, spender, amounts) before signing — a malformed or mismatched payload is refused with a structured error rather than signed blindly.
 3. Trade is submitted to the 0x relayer; `data.trade_hash` is the lookup key for status.
-4. The CLI polls for up to 10 minutes. An unresolved trade exits **12** with `error.details.trade_hash`.
+4. The CLI polls for up to 10 minutes. An unresolved trade exits **12** with `error.details.trade_hash` and, if already mined, `error.details.tx_hash`. Use the trade hash and the original profile for status lookups.
 
 ## Polling a pending trade
 

@@ -428,10 +428,13 @@ On error:
 After submission, an unresolved `swap` or `cross-chain` exits 12 with `retryable: false`.
 Use `error.details.tx_hash` to check the transaction on its block explorer. For a bridge
 or Gasless trade, follow the `0x status` command in `error.suggestion`. Gasless uses
-`error.details.trade_hash`. A standalone `status` lookup is safe to repeat.
+`error.details.trade_hash` for lookups and also returns `error.details.tx_hash` once
+the mined hash is known. Use the same profile for recovery. A standalone `status`
+lookup is safe to repeat.
 
-If you press Ctrl-C or send SIGTERM on Unix while waiting for an EVM swap receipt,
-bridge status or Gasless status, the CLI returns the same pending result. A timeout
+If you press Ctrl-C or send SIGTERM on Unix while waiting for an EVM approval or
+swap receipt, Solana confirmation, bridge status or Gasless status, the CLI returns
+the same pending result. An interrupted approval stops before the swap. A timeout
 wrapper may report its own exit code (such as 124). Read the JSON before deciding
 what to do next. A forced kill (SIGKILL) cannot produce a final result.
 

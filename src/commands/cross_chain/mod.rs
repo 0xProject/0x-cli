@@ -8,6 +8,7 @@ mod stream;
 
 pub use output::{CrossChainDryRunOutput, CrossChainOutput, DryRunQuote, DryRunStep};
 
+use crate::api::poll::Submitted;
 use crate::chain;
 use crate::cli::{CrossChainArgs, QuoteSort};
 use crate::commands::bridge_failure::BridgeFailure;
@@ -273,7 +274,26 @@ pub async fn run(
             },
         )
         .await
-        .map_err(|e| rpc.enrich_rpc_error(e, origin))?;
+        .map_err(|mut e| {
+            // Only the origin transfer can be tracked as a bridge. Approvals
+            // were handled separately above and keep their explorer hint.
+            if let CliError::Transaction {
+                code: ErrorCode::TransactionTimeout,
+                tx_hash: Some(tx_hash),
+                suggestion,
+                ..
+            } = &mut e
+            {
+                *suggestion = Some(
+                    Submitted::Bridge {
+                        tx_hash,
+                        chain: origin.name,
+                    }
+                    .suggestion(global.profile.as_deref()),
+                );
+            }
+            rpc.enrich_rpc_error(e, origin)
+        })?;
 
         match result {
             crate::chain::evm::SwapResult::Success(receipt) => receipt.tx_hash,
@@ -406,11 +426,12 @@ pub async fn run(
     // Step 6: Poll bridge status
     let spinner = output.spinner_guard("Tracking bridge status...");
     let origin_chain_id = origin.api_chain_id();
-    let final_status = crate::api::poll::Submitted::Bridge {
+    let final_status = Submitted::Bridge {
         tx_hash: &origin_tx_hash,
         chain: origin.name,
     }
     .poll(
+        global.profile.as_deref(),
         |elapsed, status: &crate::api::cross_chain::CrossChainStatusResponse| {
             spinner.set_message(format!("Status: {} ({}s)", status.status, elapsed));
         },

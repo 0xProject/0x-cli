@@ -219,11 +219,21 @@ pub async fn execute_solana_swap(
     // Solana RPC's confirm helper has no built-in deadline and can hang
     // forever on a stalled endpoint.
     on_status("Waiting for confirmation...");
-    let confirm = tokio::time::timeout(
-        Duration::from_secs(120),
-        rpc.confirm_transaction_with_commitment(&signature, CommitmentConfig::confirmed()),
-    )
-    .await;
+    let confirm = tokio::select! {
+        biased;
+        result = tokio::time::timeout(
+            Duration::from_secs(120),
+            rpc.confirm_transaction_with_commitment(&signature, CommitmentConfig::confirmed()),
+        ) => result,
+        () = crate::api::poll::interrupted() => {
+            return Err(CliError::Transaction {
+                code: ErrorCode::TransactionTimeout,
+                message: format!("Solana transaction {sig_str} sent. Confirmation interrupted."),
+                tx_hash: Some(sig_str),
+                suggestion: Some("Do not resubmit. Check the signature on Solscan.".into()),
+            });
+        }
+    };
 
     match confirm {
         Ok(Ok(_)) => Ok(SolanaSwapResult::Success { signature: sig_str }),

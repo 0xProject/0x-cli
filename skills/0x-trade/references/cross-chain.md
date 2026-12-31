@@ -63,13 +63,14 @@ Some Solana-origin routes (Circle CCTP: `circle_forwarder_fast`, `circle_forward
 
 ## Tracking the bridge
 
-`0x cross-chain` tracks the bridge after submitting the origin transaction. A terminal failure exits **11** with the origin hash in `data.origin_tx_hash` and any available failure details. A tracking timeout exits **12** with the origin hash in the error message. Use that hash for later checks:
+`0x cross-chain` tracks the bridge after submitting the origin transaction. A terminal failure exits **11** with the origin hash in `data.origin_tx_hash` and any available failure details. If tracking cannot determine the outcome, the CLI exits **12** with the origin hash in `error.details.tx_hash`. Check the original transfer without resubmitting it.
 
 ```bash
 0x status <origin_tx_hash> --type cross-chain --chain base --poll -o json-envelope
 ```
 
 - `--chain` is the **origin** chain.
+- Use the same `--profile` as the original transfer. If only the approval was sent, check its hash on the block explorer. Bridge tracking starts with the origin transfer.
 - A completed `0x status` lookup exits **0**, even if the bridge failed. Use `data.terminal` and `data.successful` to interpret the bridge outcome. `data.transactions[]` lists per-chain transaction hashes and any explorer links.
 - `data.status: bridge_failed` is terminal. Read `data.failure.status` and use `data.failure.reason` when present, with `data.failure_reason` as the legacy fallback. Tell the user what happens to the funds:
 

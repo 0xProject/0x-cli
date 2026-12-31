@@ -413,19 +413,43 @@ On error:
 | 1 | General error | Inspect `error.code` |
 | 2 | Input error (malformed args, unsupported chain) | Fix the command |
 | 3 | Config error | Run `0x config init` |
-| 4 | Network error | Retry with backoff |
+| 4 | Network error | Retry reads with backoff. Only repeat a trade if you know it was never submitted. |
 | 5 | Auth error | Update API key |
 | 6 | Validation failed (no liquidity, insufficient balance, token not supported) | Fix parameters or fund wallet |
 | 10 | Simulation failed | Inspect the error — may be transient (RPC) or real (revert); one retry ok, never loop |
 | 11 | Transaction reverted or bridge failed | Do NOT retry as-is |
-| 12 | Transaction pending | Poll with `0x status` |
+| 12 | Outcome unknown | Check the original submission. Do not send another trade. |
 | 20 | User cancelled | Stop; don't re-run |
 | 25 | Preview emitted, confirmation required | Re-run with `--yes` or show the quote |
 | 30 | Dry-run completed | Informational |
 
 ### Error Codes
 
-Each error includes a stable `code` string, `category`, and `retryable` boolean:
+After submission, an unresolved `swap` or `cross-chain` exits 12 with `retryable: false`.
+Use `error.details.tx_hash` to check the transaction on its block explorer. For a bridge
+or Gasless trade, follow the `0x status` command in `error.suggestion`. Gasless uses
+`error.details.trade_hash` for lookups and also returns `error.details.tx_hash` once
+the mined hash is known. The suggested command includes the profile used for
+submission, even if it came from `active_profile`. A standalone `status` lookup
+is safe to repeat.
+
+Cancelling during EVM swap preparation, including nonce or gas lookup, exits 20
+without sending the swap. If a token approval already confirmed, the CLI reports
+it separately in `error.details.approval_tx_hash`.
+
+Once an EVM approval or swap broadcast starts, interrupting it, losing the RPC
+reply or waiting 120 seconds for that reply returns exit 12 with the signed
+transaction hash. RPC request timeouts and `already known` replies also return
+exit 12. The node may have accepted the transaction. Check the hash before
+taking any further action. An unresolved approval stops the swap.
+
+If you press Ctrl-C or send SIGTERM on Unix while waiting for an EVM approval or
+swap receipt, Solana confirmation, bridge status or Gasless status, the CLI returns
+the same pending result. An interrupted approval stops before the swap. A timeout
+wrapper may report its own exit code (such as 124). Read the JSON before deciding
+what to do next. A forced kill (SIGKILL) cannot produce a final result.
+
+Each error includes a stable `code` string, `category`, and `retryable` boolean.
 
 | Code | Category | Retryable |
 |------|----------|-----------|

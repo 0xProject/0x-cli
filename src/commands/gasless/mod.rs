@@ -218,7 +218,7 @@ pub async fn run_gasless(
 
     // `poll_gasless_status` only returns Ok on a terminal state, so we know
     // `final_status.is_terminal()` is true here. Non-terminal states surface
-    // as `CliError::Timeout` (exit code 12) and are handled by the `?` above.
+    // as pending (exit code 12) and are handled by the `?` above.
     let tx = tx_hash.zip(explorer_url);
     let result = gasless_output(
         chain_info,
@@ -246,30 +246,42 @@ pub async fn run_gasless(
     Ok(output.emit_success("swap", &result, metadata, warnings, exit_code))
 }
 
-/// Poll gasless status until terminal state. ~5 min total, 5 s interval.
+/// Poll Gasless status for up to 10 minutes.
 async fn poll_gasless_status(
     client: &ApiClient,
     trade_hash: &str,
     chain_id: u64,
     spinner: Option<&indicatif::ProgressBar>,
 ) -> Result<crate::api::gasless::GaslessStatusResponse, CliError> {
-    crate::api::poll::poll_until_terminal(
-        // 10-minute total budget — gasless relayers normally land within
-        // 30s but congested L2 windows or paused operator queues can take
-        // several minutes; 5 minutes was too tight in practice.
-        crate::api::poll::PollConfig::new(5, 600, ErrorCode::TransactionTimeout),
+    let mut mined_hash = None;
+    let mut result = crate::api::poll::Submitted::Gasless {
+        trade_hash,
+        chain_id,
+    }
+    .poll(
+        client.profile.as_deref(),
         |elapsed, s: &crate::api::gasless::GaslessStatusResponse| {
+            if let Some(hash) = s.mined_hash() {
+                mined_hash = Some(hash.to_owned());
+            }
             if let Some(sp) = spinner {
                 sp.set_message(format!("Status: {} ({}s elapsed)", s.status, elapsed));
             }
         },
         || client.get_gasless_status(trade_hash, chain_id),
         |s| s.is_terminal(),
-        || {
-            format!(
-                "Gasless trade not confirmed after 300s. Check with: 0x status {trade_hash} --type gasless --chain {chain_id}"
-            )
-        },
+        crate::api::poll::interrupted(),
     )
-    .await
+    .await;
+    if let (
+        Err(CliError::Api {
+            details: Some(details),
+            ..
+        }),
+        Some(hash),
+    ) = (&mut result, mined_hash)
+    {
+        details["tx_hash"] = hash.into();
+    }
+    result
 }

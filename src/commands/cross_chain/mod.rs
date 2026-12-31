@@ -8,6 +8,7 @@ mod stream;
 
 pub use output::{CrossChainDryRunOutput, CrossChainOutput, DryRunQuote, DryRunStep};
 
+use crate::api::poll::Submitted;
 use crate::chain;
 use crate::cli::{CrossChainArgs, QuoteSort};
 use crate::commands::bridge_failure::BridgeFailure;
@@ -198,6 +199,8 @@ pub async fn run(
     }
 
     // Step 4: Handle allowance if needed (EVM origin)
+    let mut interrupt = std::pin::pin!(crate::api::poll::interrupted());
+    let mut approval_hash = None;
     if let Some(ref issues) = selected.issues {
         if let Some(ref allowance) = issues.allowance {
             if let Some(signer) = origin_wallet.evm_signer() {
@@ -213,7 +216,7 @@ pub async fn run(
                 // structured error instead of silently submitting chain_id=0
                 // (a real, attestable network).
                 let origin_chain_id = origin.evm_chain_id()?;
-                crate::chain::evm::EvmExecutor::ensure_allowance(
+                approval_hash = crate::chain::evm::EvmExecutor::approve_if_needed(
                     &origin_rpc.url,
                     origin_chain_id,
                     signer.clone(),
@@ -225,6 +228,7 @@ pub async fn run(
                     &|status| {
                         output.info(status);
                     },
+                    &mut interrupt,
                 )
                 .await
                 .map_err(|e| origin_rpc.enrich_rpc_error(e, origin))?;
@@ -247,17 +251,13 @@ pub async fn run(
         })?;
         let rpc = config::resolve_rpc(global.rpc_url.as_deref(), &config, origin)?;
 
-        // Same reasoning as the ensure_allowance call above — EVM signer
+        // Same reasoning as the approve_if_needed call above — EVM signer
         // implies EVM chain implies Some numeric id.
         let origin_chain_id = origin.evm_chain_id()?;
-        let result = crate::chain::evm::EvmExecutor::execute_swap(
+        let result = crate::chain::evm::EvmExecutor::send_swap(
             &rpc.url,
             origin_chain_id,
             signer.clone(),
-            &args.sell,
-            None, // Already handled allowance
-            &selected.sell_amount,
-            crate::cli::ApprovalStrategy::Exact,
             details.to.as_deref().unwrap_or_default(),
             details.data.as_deref().unwrap_or_default(),
             details.value.as_deref().unwrap_or("0"),
@@ -271,9 +271,29 @@ pub async fn run(
             &|status| {
                 spinner.set_message(status.to_string());
             },
+            &mut interrupt,
         )
         .await
-        .map_err(|e| rpc.enrich_rpc_error(e, origin))?;
+        .map_err(|mut e| {
+            // Only the origin transfer can be tracked as a bridge. Approvals
+            // were handled separately above and keep their explorer hint.
+            if let CliError::Transaction {
+                code: ErrorCode::TransactionTimeout,
+                tx_hash: Some(tx_hash),
+                suggestion,
+                ..
+            } = &mut e
+            {
+                *suggestion = Some(
+                    Submitted::Bridge {
+                        tx_hash,
+                        chain: origin.name,
+                    }
+                    .suggestion(client.profile.as_deref()),
+                );
+            }
+            rpc.enrich_rpc_error(e, origin).with_approval(approval_hash)
+        })?;
 
         match result {
             crate::chain::evm::SwapResult::Success(receipt) => receipt.tx_hash,
@@ -406,22 +426,18 @@ pub async fn run(
     // Step 6: Poll bridge status
     let spinner = output.spinner_guard("Tracking bridge status...");
     let origin_chain_id = origin.api_chain_id();
-    let final_status = crate::api::poll::poll_until_terminal(
-        // 60-minute total budget — long-tail bridges (cross-VM or
-        // congested L1 finality windows) can take 15-40 minutes; 10
-        // minutes was way too aggressive.
-        crate::api::poll::PollConfig::new(5, 3600, ErrorCode::BridgeTimeout),
+    let final_status = Submitted::Bridge {
+        tx_hash: &origin_tx_hash,
+        chain: origin.name,
+    }
+    .poll(
+        client.profile.as_deref(),
         |elapsed, status: &crate::api::cross_chain::CrossChainStatusResponse| {
             spinner.set_message(format!("Status: {} ({}s)", status.status, elapsed));
         },
-        || client.get_cross_chain_status(&origin_chain_id, &origin_tx_hash),
+        || client.get_submitted_bridge_status(&origin_chain_id, &origin_tx_hash),
         |s| s.is_terminal(),
-        || {
-            format!(
-                "Bridge not complete after 60 min. Track with: 0x status {origin_tx_hash} --type cross-chain --chain {} --poll",
-                args.from
-            )
-        },
+        interrupt,
     )
     .await?;
 

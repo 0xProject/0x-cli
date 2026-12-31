@@ -261,7 +261,7 @@ async fn confirm_swap(
         code: ErrorCode::TransactionTimeout,
         message: format!("Could not confirm Solana transaction {signature}: {reason}"),
         tx_hash: Some(signature.to_string()),
-        suggestion: Some("Check the signature on Solscan before submitting another swap.".into()),
+        suggestion: Some("Do not resubmit. Check the signature on Solscan.".into()),
     };
     let commitment = CommitmentConfig::confirmed();
     let poll = async {
@@ -309,9 +309,13 @@ async fn confirm_swap(
         }
     };
     // Include stalled RPC reads and sleeps in the same budget.
-    tokio::time::timeout(Duration::from_secs(120), poll)
-        .await
-        .unwrap_or_else(|_| Err(unresolved("timed out after 120s")))
+    tokio::select! {
+        biased;
+        result = tokio::time::timeout(Duration::from_secs(120), poll) => {
+            result.unwrap_or_else(|_| Err(unresolved("timed out after 120s")))
+        }
+        () = crate::api::poll::interrupted() => Err(unresolved("confirmation interrupted")),
+    }
 }
 
 #[derive(Debug)]

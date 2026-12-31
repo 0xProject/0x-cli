@@ -30,12 +30,12 @@ use clap_complete::Shell;
         \x20   1   General error\n\
         \x20   2   Input error (malformed CLI args, unsupported chain)\n\
         \x20   3   Config error (missing API key, wallet)\n\
-        \x20   4   Network error (retry with backoff)\n\
+        \x20   4   Network error (retry reads with backoff)\n\
         \x20   5   Auth error (invalid API key, plan does not include endpoint)\n\
         \x20   6   Validation failed (no liquidity, insufficient sell-token balance, token not supported)\n\
         \x20   10  Simulation failed (transient RPC issue or real revert — inspect the error; one retry is ok)\n\
         \x20   11  Transaction reverted on-chain\n\
-        \x20   12  Transaction pending (poll with '0x status')\n\
+        \x20   12  Outcome unknown (check the original submission, do not resubmit)\n\
         \x20   20  User cancelled\n\
         \x20   25  Needs confirmation (run again with --yes to execute)\n\
         \x20   30  Dry-run completed successfully"

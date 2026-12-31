@@ -27,18 +27,17 @@ What happens under the hood:
 1. Quote fetched; balance shortfalls exit 6 (`INSUFFICIENT_BALANCE`) before anything is signed.
 2. The CLI validates the EIP-712 payloads (domain, spender, amounts) before signing — a malformed or mismatched payload is refused with a structured error rather than signed blindly.
 3. Trade is submitted to the 0x relayer; `data.trade_hash` is the lookup key for status.
-4. The CLI polls briefly; if the trade hasn't confirmed in time it exits **12** with `trade_hash` still in `data`.
+4. The CLI polls for up to 10 minutes. An unresolved trade exits **12** with `error.details.trade_hash` and, if already mined, `error.details.tx_hash`. Use the trade hash and the original profile for status lookups.
 
 ## Polling a pending trade
 
-Exit 12 means "submitted, not yet terminal" — not failure. Poll:
+On exit 12, check the existing trade without resubmitting it.
 
 ```bash
 0x status <trade_hash> --type gasless --chain base --poll -o json-envelope
 ```
 
-- Exits 0 when confirmed (`data.successful: true`, `transactions[]` carries the final tx hash + explorer URL).
-- Exits 11 if the trade reverted.
+- A successful status lookup exits 0. Check `data.successful` for the trade outcome and `data.transactions` for transaction hashes.
 - `--poll-interval <seconds>` (default 5) tunes the cadence.
 
 Always pass `--type gasless`: gasless trade hashes and cross-chain origin hashes look identical (0x + 64 hex), and auto-detection prefers cross-chain.

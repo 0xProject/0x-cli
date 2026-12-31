@@ -79,6 +79,7 @@ pub(crate) enum EndpointKind {
     Gasless,
     Solana,
     CrossChain,
+    SubmittedBridgeStatus,
     Other,
 }
 
@@ -102,7 +103,7 @@ impl EndpointKind {
     fn entitlement_label(self) -> Option<&'static str> {
         match self {
             Self::Solana => Some("the Solana API"),
-            Self::CrossChain => Some("the cross-chain API"),
+            Self::CrossChain | Self::SubmittedBridgeStatus => Some("the cross-chain API"),
             _ => None,
         }
     }
@@ -164,6 +165,9 @@ pub(crate) fn suggestion_for_error_code(code: ErrorCode, endpoint: EndpointKind)
     }
 }
 
+// The HTTP middleware and post-submit status polling must both back off here.
+const EDGE_ERRORS: std::ops::RangeInclusive<u16> = 520..=526;
+
 /// Retry policy for the 0x HTTP client. Matches the team's
 /// `Retry429Strategy` (apps-rs/fee-wallets-ops/src/reqwest_utils.rs) but
 /// widens the retry set to include 408 (Request Timeout), 425 (Too Early),
@@ -182,7 +186,7 @@ impl RetryableStrategy for Retry0xStrategy {
                 let code = resp.status().as_u16();
                 if matches!(code, 408 | 425 | 429) {
                     Some(Retryable::Transient)
-                } else if (520..=526).contains(&code) {
+                } else if EDGE_ERRORS.contains(&code) {
                     // Don't compound a CF edge failure with retries.
                     Some(Retryable::Fatal)
                 } else if resp.status().is_server_error() {
@@ -256,6 +260,7 @@ fn map_send_error(e: &reqwest_middleware::Error) -> CliError {
 pub struct ApiClient {
     client: ClientWithMiddleware,
     base_url: String,
+    pub(crate) profile: Option<String>,
     /// The configured client-wide timeout, kept so streaming requests can
     /// compute their per-request override (`max(timeout, stream floor)`).
     timeout_secs: u64,
@@ -297,6 +302,7 @@ impl ApiClient {
         Ok(Self {
             client,
             base_url: BASE_URL.to_string(),
+            profile: None,
             timeout_secs,
         })
     }
@@ -315,7 +321,7 @@ impl ApiClient {
     ) -> Result<T, CliError> {
         let url = format!("{}{}", self.base_url, path);
         let req = self.client.get(&url).query(params);
-        self.send(path, req).await
+        self.send(path, req, EndpointKind::from_path(path)).await
     }
 
     /// POST with a JSON body. Retries on 408/425/429/5xx via middleware.
@@ -326,21 +332,20 @@ impl ApiClient {
     ) -> Result<T, CliError> {
         let url = format!("{}{}", self.base_url, path);
         let req = self.client.post(&url).json(body);
-        self.send(path, req).await
+        self.send(path, req, EndpointKind::from_path(path)).await
     }
 
     /// Send a request and decode the response. Retries on transient failures
     /// (408/425/429/5xx, network errors) are handled by the
     /// `RetryTransientMiddleware`; this function only sees the final response
     /// (or the final network error after retries are exhausted).
-    #[tracing::instrument(skip(self, req), fields(path = path, status))]
+    #[tracing::instrument(skip(self, req, endpoint), fields(path = path, status))]
     async fn send<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         req: reqwest_middleware::RequestBuilder,
+        endpoint: EndpointKind,
     ) -> Result<T, CliError> {
-        let endpoint = EndpointKind::from_path(path);
-
         let response = req.send().await.map_err(|e| map_send_error(&e))?;
         let response = self.check_response_status(endpoint, response).await?;
         let code = response.status().as_u16();
@@ -415,7 +420,7 @@ impl ApiClient {
         // Cloudflare edge errors (520-526): upstream origin issue. Surfaced
         // as a non-retryable server error — the middleware deliberately
         // excludes this range so we don't hammer a sick edge.
-        if (520..=526).contains(&code) {
+        if EDGE_ERRORS.contains(&code) {
             let body = response.text().await.unwrap_or_default();
             return Err(CliError::Api {
                 code: ErrorCode::InternalServerError,
@@ -514,13 +519,20 @@ impl ApiClient {
         let (code, message, details) = if let Some(ref err) = parsed {
             let nested_name = err.data.as_ref().and_then(extract_nested_name);
             let primary_name = err.name.as_deref().or(nested_name.as_deref());
-            let code = primary_name.and_then(error_code_for_api_name).unwrap_or(
-                if status == 401 || status == 403 || status == 451 {
-                    auth_default
-                } else {
-                    ErrorCode::ApiError
-                },
-            );
+            // The status service can return this 404 before it sees the origin
+            // transaction. Only the post-submit poll should retry the lookup.
+            let code = match (endpoint, status, primary_name) {
+                (EndpointKind::SubmittedBridgeStatus, 404, Some("TRANSACTION_NOT_FOUND")) => {
+                    ErrorCode::BridgeTimeout
+                }
+                _ => primary_name.and_then(error_code_for_api_name).unwrap_or(
+                    if matches!(status, 401 | 403 | 451) {
+                        auth_default
+                    } else {
+                        ErrorCode::ApiError
+                    },
+                ),
+            };
 
             let msg = err
                 .message
@@ -566,7 +578,9 @@ pub fn client_for(
     if let Some(name) = &env.profile {
         output.info(&format!("Profile '{name}' → {}", env.base_url));
     }
-    Ok(ApiClient::new(env.api_key, global.timeout)?.with_base_url(env.base_url))
+    let mut client = ApiClient::new(env.api_key, global.timeout)?.with_base_url(env.base_url);
+    client.profile = env.profile;
+    Ok(client)
 }
 
 #[cfg(test)]

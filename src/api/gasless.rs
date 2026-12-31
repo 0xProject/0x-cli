@@ -246,7 +246,7 @@ impl ApiClient {
 /// optional `0x` prefix). 0x's gasless trade hashes are 32-byte hashes (66
 /// chars with the prefix, 64 without), but we accept any all-hex length here
 /// because the API has historically used both forms.
-fn validate_trade_hash(trade_hash: &str) -> Result<(), CliError> {
+pub(super) fn validate_trade_hash(trade_hash: &str) -> Result<(), CliError> {
     let body = trade_hash
         .strip_prefix("0x")
         .or_else(|| trade_hash.strip_prefix("0X"))

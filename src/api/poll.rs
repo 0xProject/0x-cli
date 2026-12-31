@@ -96,7 +96,12 @@ impl Submitted<'_> {
             Self::Gasless {
                 trade_hash,
                 chain_id,
-            } => format!("{trade_hash} --type gasless --chain {chain_id}"),
+            } => {
+                if super::gasless::validate_trade_hash(trade_hash).is_err() {
+                    return "Do not resubmit. Verify the trade status manually.".into();
+                }
+                format!("{trade_hash} --type gasless --chain {chain_id}")
+            }
         };
         let mut hint = format!("Do not resubmit. Track with 0x status {lookup} --poll");
         if let Some(name) = profile {
@@ -337,6 +342,33 @@ mod tests {
             .suggestion
             .unwrap()
             .contains("0x status 0xdef --type gasless --chain 8453 --poll --profile=stage"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_gasless_hash_is_retained_without_suggesting_a_command() {
+        let client = crate::api::ApiClient::new("test".into(), 30).unwrap();
+        let trade_hash = "not a hash";
+        let error = Submitted::Gasless {
+            trade_hash,
+            chain_id: 8453,
+        }
+        .poll(
+            Some("stage"),
+            |_, _| {},
+            || client.get_gasless_status(trade_hash, 8453),
+            |_| false,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        let detail = ErrorDetail::from(&error);
+        assert_eq!(error.exit_code(), 12);
+        assert!(!detail.retryable);
+        assert_eq!(detail.details.unwrap()["trade_hash"], trade_hash);
+        assert_eq!(
+            detail.suggestion.unwrap(),
+            "Do not resubmit. Verify the trade status manually."
+        );
     }
 
     #[tokio::test(start_paused = true)]
